@@ -82,15 +82,15 @@ type StatusOption interface {
 	applyStatus(*statusConfig) error
 }
 
-// spinnerStatusOption satisfies both [SpinnerOption] and [StatusOption].
-// Returned by [WithSpinnerType] and [WithSpinnerIcons] so those options can
-// be passed to either [Context.Spinner] or [Context.Status].
-type spinnerStatusOption interface {
+// SpinnerStatusOption configures both [Context.Spinner] and [Context.Status].
+// [WithTitle], [WithSpinnerType], and [WithSpinnerIcons] return it so one
+// option value can be passed to either call.
+type SpinnerStatusOption interface {
 	SpinnerOption
 	StatusOption
 }
 
-// sharedOption is the concrete type behind [spinnerStatusOption].
+// sharedOption is the concrete type behind [SpinnerStatusOption].
 type sharedOption struct {
 	spinnerFn func(*spinnerConfig) error
 	statusFn  func(*statusConfig) error
@@ -124,7 +124,7 @@ type spinnerConfig struct {
 //
 //	c.Spinner(fn, WithTitle("Deploying"), WithSpinnerType(SpinnerDots()))
 //	c.Status(fn, WithTitle("Deploying"), WithSpinnerType(SpinnerDots()))
-func WithSpinnerType(t SpinnerType) spinnerStatusOption {
+func WithSpinnerType(t SpinnerType) SpinnerStatusOption {
 	return sharedOption{
 		spinnerFn: func(c *spinnerConfig) error { c.spinnerType = t; return nil },
 		statusFn:  func(c *statusConfig) error { c.spinnerType = t; return nil },
@@ -138,7 +138,7 @@ func WithSpinnerType(t SpinnerType) spinnerStatusOption {
 // Example:
 //
 //	c.Spinner(fn, WithSpinnerIcons(Icons{Success: "+", Error: "x"}))
-func WithSpinnerIcons(icons Icons) spinnerStatusOption {
+func WithSpinnerIcons(icons Icons) SpinnerStatusOption {
 	return sharedOption{
 		spinnerFn: func(c *spinnerConfig) error { c.icons = icons; return nil },
 		statusFn:  func(c *statusConfig) error { c.icons = icons; return nil },

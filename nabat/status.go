@@ -48,7 +48,7 @@ type statusConfig struct {
 //
 //	c.Spinner(fn, nabat.WithTitle("Deploying"))
 //	c.Status(fn, nabat.WithTitle("Deploying"))
-func WithTitle(title string) spinnerStatusOption {
+func WithTitle(title string) SpinnerStatusOption {
 	return sharedOption{
 		spinnerFn: func(c *spinnerConfig) error { c.title = title; return nil },
 		statusFn:  func(c *statusConfig) error { c.title = title; return nil },
