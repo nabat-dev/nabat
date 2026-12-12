@@ -774,34 +774,35 @@ func TestPadRightANSIAwareStatus(t *testing.T) {
 		"padded string must have visible width 10")
 }
 
-// TestStatusSetCompletionOverridesFnError asserts that SetCompletion takes
-// precedence over the fn error.
-func TestStatusSetCompletionOverridesFnError(t *testing.T) {
+// TestStatusSetCompletionDoesNotMaskFailure asserts that failure and
+// cancellation win over SetCompletion.
+func TestStatusSetCompletionDoesNotMaskFailure(t *testing.T) {
 	t.Parallel()
 
 	st := &Status{}
 	st.SetCompletion(RowSuccess)
 
-	// Even with a non-nil error, the override wins.
-	assert.Equal(t, RowSuccess, st.completionState(assert.AnError))
+	assert.Equal(t, RowError, st.headerState(kindFailure))
+	assert.Equal(t, RowWarning, st.headerState(kindCancel))
+	assert.Equal(t, RowSuccess, st.headerState(kindSuccess))
 }
 
-// TestStatusCompletionDeriveFromFnError asserts that when SetCompletion is
-// not called, a non-nil fn error produces RowError.
+// TestStatusCompletionDeriveFromFnError asserts that a failure header is
+// RowError when SetCompletion was not called.
 func TestStatusCompletionDeriveFromFnError(t *testing.T) {
 	t.Parallel()
 
 	st := &Status{}
-	assert.Equal(t, RowError, st.completionState(assert.AnError))
+	assert.Equal(t, RowError, st.headerState(kindFailure))
 }
 
-// TestStatusCompletionDeriveFromFnSuccess asserts that when SetCompletion is
-// not called and fn returns nil, the state is RowSuccess.
+// TestStatusCompletionDeriveFromFnSuccess asserts that a successful result
+// uses RowSuccess when SetCompletion was not called.
 func TestStatusCompletionDeriveFromFnSuccess(t *testing.T) {
 	t.Parallel()
 
 	st := &Status{}
-	assert.Equal(t, RowSuccess, st.completionState(nil))
+	assert.Equal(t, RowSuccess, st.headerState(kindSuccess))
 }
 
 // TestStatusCompletionRowStatesDoNotBubble asserts that individual row error
@@ -813,8 +814,7 @@ func TestStatusCompletionRowStatesDoNotBubble(t *testing.T) {
 	st.Row("a").Error()
 	st.Row("b").Success()
 
-	// fn returned nil; no SetCompletion call.
-	assert.Equal(t, RowSuccess, st.completionState(nil),
+	assert.Equal(t, RowSuccess, st.headerState(kindSuccess),
 		"row errors must not bubble up to header completion state")
 }
 

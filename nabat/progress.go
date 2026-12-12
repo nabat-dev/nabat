@@ -15,16 +15,21 @@
 package nabat
 
 import (
+	"context"
 	"fmt"
+	"math"
 	"sync"
+	"time"
+	"unicode"
 
 	"charm.land/bubbles/v2/progress"
+	"github.com/charmbracelet/x/ansi"
 
 	"nabat.dev/theme"
 )
 
-// Fill presets for [WithProgressBarFillCharacters], mirroring bubbles defaults
-// so callers need not import the progress package.
+// Fill presets for [WithProgressFillCharacters]. The values match the renderer
+// defaults, and the type is rune, so callers do not import that package.
 //
 //   - [ProgressFillHalfBlock]: left half block (▌)
 //   - [ProgressFillFullBlock]: full block (█)
@@ -35,267 +40,392 @@ var (
 	ProgressEmptyLight    = progress.DefaultEmptyCharBlock
 )
 
-// ProgressBar tracks a finite number of steps on stderr so progress does not
-// corrupt piped stdout. On a TTY the bar updates in place; otherwise each update
-// prints "[current/total]". Theme colors apply unless [WithoutProgressBarTheme]
-// is set. Safe for concurrent Increment/Add/Set/Done after construction.
-type ProgressBar struct {
-	mu      sync.Mutex
-	model   progress.Model
-	out     *writer
-	total   int
-	current int
-	tty     bool
+// progressConfig is the resolved configuration for one [Context.Progress] call.
+type progressConfig struct {
+	title       string
+	success     string
+	delay       time.Duration
+	delaySet    bool
+	width       int
+	widthSet    bool
+	percentage  bool
+	hideCounter bool
+	fillSet     bool
+	fillFull    rune
+	fillEmpty   rune
 }
 
-// ProgressBarOption configures [Context.ProgressBar]. Option errors aggregate
-// into a [ConfigErrors] at call time.
-type ProgressBarOption func(*progressBarConfig) error
-
-type progressBarConfig struct {
-	width int
-
-	withoutTheme bool
-
-	fillCharsSet bool
-	fillFull     rune
-	fillEmpty    rune
-
-	withoutPercentage bool
-
-	scaledBlendSet bool
-	scaledBlend    bool
-
-	springSet     bool
-	springFreq    float64
-	springDamping float64
-}
-
-// WithProgressBarWidth sets the character width of the bar. w must be > 0.
-func WithProgressBarWidth(w int) ProgressBarOption {
-	return func(c *progressBarConfig) error {
-		if w <= 0 {
-			return fmt.Errorf("nabat: WithProgressBarWidth: w must be > 0, got %d", w)
-		}
-		c.width = w
-		return nil
-	}
-}
-
-// WithoutProgressBarTheme skips colors from [App.Theme] when stderr is a
-// terminal. The bar uses the bubbles library default gradient instead.
-//
-// Non-terminal stderr already renders "[current/total]" lines without themed
-// ANSI styling.
-func WithoutProgressBarTheme() ProgressBarOption {
-	return func(c *progressBarConfig) error {
-		c.withoutTheme = true
-		return nil
-	}
-}
-
-// WithProgressBarFillCharacters sets the runes for filled and empty segments.
+// WithProgressWidth caps the live bar at w columns. The bar is never wider
+// than the terminal. w must be greater than zero.
 //
 // Example:
 //
-//	WithProgressBarFillCharacters(nabat.ProgressFillFullBlock, nabat.ProgressEmptyLight)
-func WithProgressBarFillCharacters(full, empty rune) ProgressBarOption {
-	return func(c *progressBarConfig) error {
-		c.fillCharsSet = true
+//	c.Progress(len(files), fn, WithProgressWidth(40))
+func WithProgressWidth(w int) ProgressOption {
+	return progressOnlyOption(func(c *progressConfig) error {
+		if w <= 0 {
+			return fmt.Errorf("nabat: WithProgressWidth: w must be > 0, got %d", w)
+		}
+		c.width = w
+		c.widthSet = true
+		return nil
+	})
+}
+
+// WithProgressPercentage shows a rounded whole percent instead of current / total.
+// It conflicts with [WithoutProgressCounter].
+func WithProgressPercentage() ProgressOption {
+	return progressOnlyOption(func(c *progressConfig) error {
+		c.percentage = true
+		return nil
+	})
+}
+
+// WithoutProgressCounter hides the live indicator. The cancellation line still
+// prints current / total, unless [WithProgressPercentage] is also set, which
+// is rejected.
+func WithoutProgressCounter() ProgressOption {
+	return progressOnlyOption(func(c *progressConfig) error {
+		c.hideCounter = true
+		return nil
+	})
+}
+
+// WithProgressFillCharacters sets the fill and track runes. Each must be
+// printable and one cell wide. Prefer [ProgressFillHalfBlock],
+// [ProgressFillFullBlock], and [ProgressEmptyLight].
+//
+// Example:
+//
+//	WithProgressFillCharacters(ProgressFillFullBlock, ProgressEmptyLight)
+func WithProgressFillCharacters(full, empty rune) ProgressOption {
+	return progressOnlyOption(func(c *progressConfig) error {
+		if err := validateFillRune("full", full); err != nil {
+			return err
+		}
+		if err := validateFillRune("empty", empty); err != nil {
+			return err
+		}
+		c.fillSet = true
 		c.fillFull = full
 		c.fillEmpty = empty
 		return nil
-	}
+	})
 }
 
-// WithoutProgressBarPercentage hides the trailing numeric percentage on the bar.
-//
-// Example:
-//
-//	WithoutProgressBarPercentage()
-func WithoutProgressBarPercentage() ProgressBarOption {
-	return func(c *progressBarConfig) error {
-		c.withoutPercentage = true
-		return nil
+func validateFillRune(name string, r rune) error {
+	if !unicode.IsPrint(r) || ansi.StringWidth(string(r)) != 1 {
+		return fmt.Errorf("nabat: WithProgressFillCharacters: %s rune must be a printable single-cell character", name)
 	}
+	return nil
 }
 
-// WithProgressBarScaledBlend sets whether a multi-color blend scales to the
-// filled width only (enabled) or spans the full bar width until 100% (disabled,
-// the bubbles default).
-//
-// Example:
-//
-//	WithProgressBarScaledBlend(true)
-func WithProgressBarScaledBlend(enabled bool) ProgressBarOption {
-	return func(c *progressBarConfig) error {
-		c.scaledBlendSet = true
-		c.scaledBlend = enabled
-		return nil
-	}
+type progressOnlyOption func(*progressConfig) error
+
+func (f progressOnlyOption) applyProgress(c *progressConfig) error { return f(c) }
+
+// Progress is the handle passed into the [Context.Progress] callback. Its
+// methods are safe to call from other goroutines. Hitting total does not end
+// the callback, and later updates are ignored.
+type Progress struct {
+	mu      sync.Mutex
+	total   int
+	current int
+	title   string
+	detail  string
+	closed  bool
+	frames  chan struct{}
 }
 
-// WithProgressBarSpring sets frequency and damping on the embedded bubbles
-// model. Nabat renders with [progress.Model.ViewAs] and does not run spring
-// frame ticks. Both values must be > 0.
-//
-// Example:
-//
-//	WithProgressBarSpring(25.0, 1.0)
-func WithProgressBarSpring(frequency, damping float64) ProgressBarOption {
-	return func(c *progressBarConfig) error {
-		if frequency <= 0 {
-			return fmt.Errorf("nabat: WithProgressBarSpring: frequency must be > 0, got %v", frequency)
-		}
-		if damping <= 0 {
-			return fmt.Errorf("nabat: WithProgressBarSpring: damping must be > 0, got %v", damping)
-		}
-		c.springSet = true
-		c.springFreq = frequency
-		c.springDamping = damping
-		return nil
-	}
-}
+// Increment adds one completed step.
+func (p *Progress) Increment() { p.Add(1) }
 
-// ProgressBar creates a bar for total steps (> 0). Advance with
-// [ProgressBar.Increment], [ProgressBar.Add], or [ProgressBar.Set], then
-// [ProgressBar.Done]. total <= 0 and option errors aggregate into a
-// [ConfigErrors].
-//
-// Example:
-//
-//	bar, err := c.ProgressBar(len(files))
-//	for _, f := range files { process(f); bar.Increment() }
-//	bar.Done()
-func (c *Context) ProgressBar(total int, opts ...ProgressBarOption) (*ProgressBar, error) {
-	cfg := &progressBarConfig{width: 40}
-	var errs ConfigErrors
-	if total <= 0 {
-		errs.AddErr(fmt.Errorf("nabat: ProgressBar: total must be > 0, got %d", total))
-	}
-	for i, opt := range opts {
-		if opt == nil {
-			errs.AddErr(fmtErrInvalidOption("progress bar option", i))
-			continue
-		}
-		if err := opt(cfg); err != nil {
-			errs.AddErr(err)
-		}
-	}
-	if errs.HasIssues() {
-		return nil, &errs
-	}
-
-	model := buildProgressModel(c, cfg)
-
-	bar := &ProgressBar{
-		model: model,
-		out:   &writer{w: c.io.ErrOut},
-		total: total,
-		tty:   c.io.IsStderrTTY(),
-	}
-	bar.render()
-	return bar, nil
-}
-
-func buildProgressModel(c *Context, cfg *progressBarConfig) progress.Model {
-	useTheme := !cfg.withoutTheme && c.io.IsStderrTTY()
-
-	opts := make([]progress.Option, 0, 8)
-	opts = append(opts, progress.WithWidth(cfg.width))
-
-	if useTheme {
-		rt := c.app.Theme()
-		opts = append(opts, progress.WithColors(
-			rt.Style(theme.AccentPrimary).GetForeground(),
-			rt.Style(theme.TextLink).GetForeground(),
-		))
-	} else {
-		opts = append(opts, progress.WithDefaultBlend())
-	}
-
-	if cfg.fillCharsSet {
-		opts = append(opts, progress.WithFillCharacters(cfg.fillFull, cfg.fillEmpty))
-	}
-	if cfg.withoutPercentage {
-		opts = append(opts, progress.WithoutPercentage())
-	}
-	if cfg.scaledBlendSet {
-		opts = append(opts, progress.WithScaled(cfg.scaledBlend))
-	}
-	if cfg.springSet {
-		opts = append(opts, progress.WithSpringOptions(cfg.springFreq, cfg.springDamping))
-	}
-
-	model := progress.New(opts...)
-	if useTheme {
-		rt := c.app.Theme()
-		model.EmptyColor = rt.Style(theme.TextMuted).GetForeground()
-		model.PercentageStyle = rt.Style(theme.TextSecondary)
-	}
-	return model
-}
-
-// Increment advances the bar by one step, equivalent to Add(1).
-func (p *ProgressBar) Increment() {
-	p.Add(1)
-}
-
-// Add advances the bar by n steps. The position stays clamped between 0 and the
-// configured total.
-func (p *ProgressBar) Add(n int) {
+// Add applies a signed delta and clamps the count to [0, total].
+func (p *Progress) Add(n int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.current += n
-	if p.current < 0 {
-		p.current = 0
+	if p.closed {
+		return
 	}
-	if p.current > p.total {
-		p.current = p.total
-	}
-	p.render()
+	p.setLocked(p.current + n)
+	p.signalLocked()
 }
 
-// Set sets the bar to n completed steps. n is clamped to [0, total].
-func (p *ProgressBar) Set(n int) {
+// Set stores an absolute count, clamped to [0, total].
+func (p *Progress) Set(n int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.closed {
+		return
+	}
+	p.setLocked(n)
+	p.signalLocked()
+}
+
+// SetTitle replaces the header title.
+func (p *Progress) SetTitle(title string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return
+	}
+	p.title = title
+	p.signalLocked()
+}
+
+// SetDetail sets the optional muted line under the bar. An empty string
+// removes that row.
+func (p *Progress) SetDetail(detail string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return
+	}
+	p.detail = detail
+	p.signalLocked()
+}
+
+func (p *Progress) setLocked(n int) {
 	if n < 0 {
 		n = 0
 	}
-	p.current = min(n, p.total)
-	p.render()
+	if n > p.total {
+		n = p.total
+	}
+	p.current = n
 }
 
-// Done marks the bar as complete and moves to the next line. It uses the same
-// mutex as [ProgressBar.Increment], [ProgressBar.Add], and [ProgressBar.Set];
-// call it once when work is finished.
-func (p *ProgressBar) Done() {
+func (p *Progress) signalLocked() {
+	if p.closed || p.frames == nil {
+		return
+	}
+	select {
+	case p.frames <- struct{}{}:
+	default:
+	}
+}
+
+func (p *Progress) close() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.current = p.total
-	if p.tty {
-		p.out.printf("\r%s\n", p.model.ViewAs(1.0))
-	} else {
-		p.out.printf("[%d/%d]\n", p.current, p.total)
+	if p.closed {
+		return
+	}
+	p.closed = true
+	if p.frames != nil {
+		close(p.frames)
 	}
 }
 
-// render writes one frame of the bar. The caller must hold p.mu.
+type progressSnap struct {
+	current int
+	total   int
+	title   string
+	detail  string
+}
+
+func (p *Progress) snapshot() progressSnap {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return progressSnap{
+		current: p.current,
+		total:   p.total,
+		title:   p.title,
+		detail:  p.detail,
+	}
+}
+
+func roundedPercent(current, total int) int {
+	if total <= 0 {
+		return 0
+	}
+	return int(math.Round(float64(current) / float64(total) * 100))
+}
+
+func countLabel(current, total int) string {
+	return fmt.Sprintf("%d / %d", current, total)
+}
+
+func percentLabel(current, total int) string {
+	return fmt.Sprintf("%d%%", roundedPercent(current, total))
+}
+
+// Progress shows a bar on stderr while fn runs. total must be greater than
+// zero. fn receives a child of [Context.Context] and starts right away. On a
+// TTY the bar waits [WithDelay] (default 200ms). Otherwise the title prints
+// once, then one last line.
 //
-// [Context.ProgressBar] guarantees p.total > 0, so no zero-divisor guard is
-// needed.
-func (p *ProgressBar) render() {
-	pct := float64(p.current) / float64(p.total)
-	if pct < 0 {
-		pct = 0
+// Example:
+//
+//	return c.Progress(len(names), func(ctx context.Context, p *Progress) error {
+//	    for _, name := range names {
+//	        if err := ctx.Err(); err != nil {
+//	            return err
+//	        }
+//	        p.SetDetail(name)
+//	        if err := process(ctx, name); err != nil {
+//	            return err
+//	        }
+//	        p.Increment()
+//	    }
+//	    return nil
+//	}, WithTitle("Processing files"))
+func (c *Context) Progress(total int, fn func(context.Context, *Progress) error, opts ...ProgressOption) error {
+	cfg := &progressConfig{}
+	var errs ConfigErrors
+	if total <= 0 {
+		errs.AddErr(fmt.Errorf("nabat: Progress: total must be > 0, got %d", total))
 	}
-	if pct > 1 {
-		pct = 1
+	for i, opt := range opts {
+		if opt == nil {
+			errs.AddErr(fmtErrInvalidOption("progress option", i))
+			continue
+		}
+		if err := opt.applyProgress(cfg); err != nil {
+			errs.AddErr(err)
+		}
 	}
-	if p.tty {
-		p.out.printf("\r%s", p.model.ViewAs(pct))
+	if fn == nil {
+		errs.AddErr(fmt.Errorf("%w: progress callback is nil", ErrInvalidOption))
+	}
+	if cfg.percentage && cfg.hideCounter {
+		errs.AddErr(fmt.Errorf("nabat: Progress: WithProgressPercentage conflicts with WithoutProgressCounter"))
+	}
+	if errs.HasIssues() {
+		return &errs
+	}
+
+	parent, ctx, cancel, err := c.startOperation()
+	if err != nil {
+		return err
+	}
+	defer cancel()
+
+	handle := &Progress{
+		total:  total,
+		title:  cfg.title,
+		frames: make(chan struct{}, 1),
+	}
+	box := newErrBox()
+	go func() {
+		box.deliver(fn(ctx, handle))
+	}()
+
+	delay := defaultSpinnerDelay
+	if cfg.delaySet {
+		delay = cfg.delay
+	}
+
+	if !c.io.IsStderrTTY() {
+		return c.finishPlainProgress(handle, cfg, parent, ctx, box)
+	}
+
+	fnErr, ready := waitLive(ctx, box, delay)
+	if ready {
+		return c.writeProgressResult(handle, cfg, parent, ctx, cancel, box, fnErr, true)
+	}
+	model := newProgressModel(c, handle, cfg, parent, ctx, cancel, box)
+	final, sink, runErr := c.runTea(cancel, model)
+	return c.settleTea(parent, ctx, cancel, box, final, sink, runErr)
+}
+
+func waitLive(ctx context.Context, box *errBox, delay time.Duration) (error, bool) {
+	if delay <= 0 {
+		return box.tryReady()
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case err := <-box.ch:
+		return err, true
+	case <-ctx.Done():
+		return box.wait(), true
+	case <-timer.C:
+		return box.tryReady()
+	}
+}
+
+func (c *Context) finishPlainProgress(handle *Progress, cfg *progressConfig, parent, op context.Context, box *errBox) error {
+	if cfg.title != "" {
+		if _, err := fmt.Fprintln(c.io.ErrOut, cfg.title); err != nil {
+			fnErr := box.wait()
+			handle.close()
+			result, _ := classifyDisplay(fnErr, err, parent.Err(), op.Err())
+			return result
+		}
+	}
+	fnErr := box.wait()
+	return c.writeProgressResult(handle, cfg, parent, op, nil, nil, fnErr, false)
+}
+
+func (c *Context) writeProgressResult(handle *Progress, cfg *progressConfig, parent, op context.Context, cancel context.CancelFunc, box *errBox, fnErr error, tty bool) error {
+	handle.close()
+	parentErr, opErr := parent.Err(), op.Err()
+	result, kind := classifyDisplay(fnErr, nil, parentErr, opErr)
+	var wErr error
+	var wrote bool
+	if tty {
+		model := newProgressModel(c, handle, cfg, parent, op, cancel, box)
+		model.out.kind = kind
+		model.out.finished = true
+		_, wErr = fmt.Fprint(c.io.RawErrOut(), model.renderFinal())
+		wrote = wErr == nil
 	} else {
-		p.out.printf("[%d/%d]\n", p.current, p.total)
+		line := plainProgressLine(handle, cfg, kind)
+		if line != "" {
+			_, wErr = fmt.Fprintln(c.io.ErrOut, line)
+			wrote = wErr == nil
+		}
 	}
+	if wErr != nil {
+		result, _ = classifyDisplay(fnErr, wErr, parentErr, opErr)
+		return result
+	}
+	if kind == kindCancel && wrote {
+		c.noteDisplayedCancel(result)
+	}
+	return result
+}
+
+func plainProgressLine(handle *Progress, cfg *progressConfig, kind resultKind) string {
+	snap := handle.snapshot()
+	switch kind {
+	case kindSuccess:
+		if cfg.success != "" && cfg.success != cfg.title {
+			return cfg.success
+		}
+		if snap.title != "" && snap.title != cfg.title {
+			return snap.title
+		}
+		if cfg.title == "" && cfg.success == "" {
+			return countLabel(snap.current, snap.total)
+		}
+		return ""
+	case kindCancel:
+		indicator := countLabel(snap.current, snap.total)
+		if cfg.percentage {
+			indicator = percentLabel(snap.current, snap.total)
+		}
+		return "Canceled · " + indicator
+	default:
+		return countLabel(snap.current, snap.total)
+	}
+}
+
+func buildProgressModel(c *Context, cfg *progressConfig, width int) progress.Model {
+	if width < 1 {
+		width = 1
+	}
+	rt := c.app.Theme()
+	opts := []progress.Option{
+		progress.WithWidth(width),
+		progress.WithoutPercentage(),
+		progress.WithColors(rt.Style(theme.AccentPrimary).GetForeground()),
+	}
+	if cfg.fillSet {
+		opts = append(opts, progress.WithFillCharacters(cfg.fillFull, cfg.fillEmpty))
+	}
+	model := progress.New(opts...)
+	model.EmptyColor = rt.Style(theme.TextMuted).GetForeground()
+	return model
 }

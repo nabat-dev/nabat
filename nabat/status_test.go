@@ -15,6 +15,7 @@
 package nabat
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -29,7 +30,7 @@ func TestStatusNonTTYTitlePrinted(t *testing.T) {
 	io, _, _, stderr := testIO()
 	app := MustNew("test", WithIO(io))
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		return c.Status(func(_ *Status) error {
+		return c.Status(func(_ context.Context, _ *Status) error {
 			return nil
 		}, WithTitle("Deploying"))
 	}))
@@ -46,7 +47,7 @@ func TestStatusNonTTYNoTitleNoOutput(t *testing.T) {
 	io, _, _, stderr := testIO()
 	app := MustNew("test", WithIO(io))
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		return c.Status(func(_ *Status) error {
+		return c.Status(func(_ context.Context, _ *Status) error {
 			return nil
 		})
 	}))
@@ -63,7 +64,7 @@ func TestStatusNonTTYRowTablePrinted(t *testing.T) {
 	io, _, _, stderr := testIO()
 	app := MustNew("test", WithIO(io))
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		return c.Status(func(st *Status) error {
+		return c.Status(func(_ context.Context, st *Status) error {
 			st.Row("pod/api").Set("Running", "healthy").Success()
 			st.Row("pod/worker").Set("Failed", "OOMKilled").Error()
 			return nil
@@ -91,7 +92,7 @@ func TestStatusNonTTYNoRowsNoTable(t *testing.T) {
 	io, _, _, stderr := testIO()
 	app := MustNew("test", WithIO(io))
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		return c.Status(func(_ *Status) error {
+		return c.Status(func(_ context.Context, _ *Status) error {
 			return nil
 		}, WithTitle("Loading"))
 	}))
@@ -108,7 +109,7 @@ func TestStatusNonTTYLabelAppears(t *testing.T) {
 	io, _, _, stderr := testIO()
 	app := MustNew("test", WithIO(io))
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		return c.Status(func(st *Status) error {
+		return c.Status(func(_ context.Context, st *Status) error {
 			st.Row("uid-123").Label("my-deployment").Set("Running").Success()
 			return nil
 		})
@@ -129,7 +130,7 @@ func TestStatusNonTTYColumnHeadersAppear(t *testing.T) {
 	io, _, _, stderr := testIO()
 	app := MustNew("test", WithIO(io))
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		return c.Status(func(st *Status) error {
+		return c.Status(func(_ context.Context, st *Status) error {
 			st.Row("k").Set("Running").Success()
 			return nil
 		}, WithColumns("OBJECT", "STATUS"), WithTitle("Events"))
@@ -151,7 +152,7 @@ func TestStatusNonTTYWithoutElapsedNoAGE(t *testing.T) {
 	io, _, _, stderr := testIO()
 	app := MustNew("test", WithIO(io))
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		return c.Status(func(st *Status) error {
+		return c.Status(func(_ context.Context, st *Status) error {
 			st.Row("k").Set("Running").Success()
 			return nil
 		}, WithColumns("OBJECT", "STATUS"), WithoutElapsed())
@@ -173,7 +174,7 @@ func TestStatusNonTTYCustomIconsAppear(t *testing.T) {
 	io, _, _, stderr := testIO()
 	app := MustNew("test", WithIO(io))
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		return c.Status(func(st *Status) error {
+		return c.Status(func(_ context.Context, st *Status) error {
 			st.Row("k").Set("ok").Success()
 			return nil
 		}, WithStatusIcons(Icons{Success: "+"}))
@@ -194,7 +195,7 @@ func TestStatusNonTTYPerRowIconOverride(t *testing.T) {
 	io, _, _, stderr := testIO()
 	app := MustNew("test", WithIO(io))
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		return c.Status(func(st *Status) error {
+		return c.Status(func(_ context.Context, st *Status) error {
 			st.Row("k").Set("ok").Icon("★").Success()
 			return nil
 		})
@@ -214,7 +215,7 @@ func TestStatusNonTTYHiddenRowsExcluded(t *testing.T) {
 	io, _, _, stderr := testIO()
 	app := MustNew("test", WithIO(io))
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		return c.Status(func(st *Status) error {
+		return c.Status(func(_ context.Context, st *Status) error {
 			st.Row("visible").Set("ok").Success()
 			st.Row("hidden").Set("secret").Success().Hide()
 			return nil
@@ -237,7 +238,7 @@ func TestStatusNonTTYPropagatesFnError(t *testing.T) {
 	app := MustNew("test", WithIO(io))
 	var got error
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		got = c.Status(func(_ *Status) error {
+		got = c.Status(func(_ context.Context, _ *Status) error {
 			return assert.AnError
 		})
 		return nil
@@ -255,7 +256,7 @@ func TestStatusNonTTYTableAppearsAfterFnError(t *testing.T) {
 	io, _, _, stderr := testIO()
 	app := MustNew("test", WithIO(io))
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		err := c.Status(func(st *Status) error {
+		err := c.Status(func(_ context.Context, st *Status) error {
 			st.Row("item").Set("in progress")
 			return assert.AnError
 		})
@@ -276,7 +277,7 @@ func TestStatusNonTTYColumnAlignment(t *testing.T) {
 	io, _, _, stderr := testIO()
 	app := MustNew("test", WithIO(io))
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		return c.Status(func(st *Status) error {
+		return c.Status(func(_ context.Context, st *Status) error {
 			st.Row("short").Set("Running").Success()
 			st.Row("a-much-longer-key").Set("Failed").Error()
 			return nil
@@ -308,7 +309,7 @@ func TestStatusFnAlwaysCalled(t *testing.T) {
 	io, _, _, _ := testIO()
 	app := MustNew("test", WithIO(io))
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		return c.Status(func(_ *Status) error {
+		return c.Status(func(_ context.Context, _ *Status) error {
 			called = true
 			return nil
 		})
@@ -326,7 +327,7 @@ func TestStatusWithSpinnerTypeOption(t *testing.T) {
 	io, _, _, _ := testIO()
 	app := MustNew("test", WithIO(io))
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		return c.Status(func(_ *Status) error {
+		return c.Status(func(_ context.Context, _ *Status) error {
 			return nil
 		}, WithSpinnerType(SpinnerDots()))
 	}))
@@ -341,7 +342,7 @@ func TestStatusWithSpinnerIconsOption(t *testing.T) {
 	io, _, _, _ := testIO()
 	app := MustNew("test", WithIO(io))
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		return c.Status(func(st *Status) error {
+		return c.Status(func(_ context.Context, st *Status) error {
 			st.Row("k").Success()
 			return nil
 		}, WithSpinnerIcons(Icons{Success: "+"}))
@@ -352,7 +353,7 @@ func TestStatusWithSpinnerIconsOption(t *testing.T) {
 	io2, _, _, stderr2 := testIO()
 	app2 := MustNew("test", WithIO(io2))
 	app2.MustCommand("run", WithRun(func(c *Context) error {
-		return c.Status(func(st *Status) error {
+		return c.Status(func(_ context.Context, st *Status) error {
 			st.Row("k").Success()
 			return nil
 		}, WithSpinnerIcons(Icons{Success: "+"}))

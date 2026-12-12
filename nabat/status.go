@@ -16,7 +16,6 @@ package nabat
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -26,17 +25,18 @@ import (
 	"charm.land/bubbles/v2/spinner"
 
 	"nabat.dev/theme"
-
-	tea "charm.land/bubbletea/v2"
 )
 
 // statusConfig holds the resolved configuration for a [Context.Status] call.
 type statusConfig struct {
 	title       string
+	success     string
 	columns     []string
 	spinnerType SpinnerType
 	icons       Icons
 	noElapsed   bool
+	delay       time.Duration
+	delaySet    bool
 }
 
 // WithTitle sets the header title for [Context.Spinner] or [Context.Status].
@@ -48,10 +48,11 @@ type statusConfig struct {
 //
 //	c.Spinner(fn, nabat.WithTitle("Deploying"))
 //	c.Status(fn, nabat.WithTitle("Deploying"))
-func WithTitle(title string) SpinnerStatusOption {
+func WithTitle(title string) LiveOption {
 	return sharedOption{
-		spinnerFn: func(c *spinnerConfig) error { c.title = title; return nil },
-		statusFn:  func(c *statusConfig) error { c.title = title; return nil },
+		spinnerFn:  func(c *spinnerConfig) error { c.title = title; return nil },
+		statusFn:   func(c *statusConfig) error { c.title = title; return nil },
+		progressFn: func(c *progressConfig) error { c.title = title; return nil },
 	}
 }
 
@@ -101,6 +102,7 @@ func WithStatusIcons(icons Icons) StatusOption {
 type Status struct {
 	mu          sync.Mutex
 	headerTitle string
+	closed      bool
 	rows        []*StatusRow          // insertion-ordered
 	rowIdx      map[string]*StatusRow // key -> row
 	icons       Icons
@@ -113,8 +115,11 @@ type Status struct {
 // the work function returns is a harmless no-op.
 func (s *Status) SetTitle(title string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
 	s.headerTitle = title
-	s.mu.Unlock()
 }
 
 // SetCompletion sets the header's final icon state explicitly. The value is
@@ -123,7 +128,16 @@ func (s *Status) SetTitle(title string) {
 // It is safe to call from any goroutine; last writer wins.
 func (s *Status) SetCompletion(state RowState) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
 	s.completion = &state
+}
+
+func (s *Status) close() {
+	s.mu.Lock()
+	s.closed = true
 	s.mu.Unlock()
 }
 
@@ -233,18 +247,21 @@ func (s *Status) allRowSnapshots() []rowSnapshot {
 	return snaps
 }
 
-// completionState determines the header icon. If SetCompletion was called,
-// that value is returned. Otherwise: fn error != nil returns RowError, nil
-// returns RowSuccess. Row states do not bubble up to the header.
-func (s *Status) completionState(fnErr error) RowState {
+// headerState chooses the header icon. Failure and cancellation win over
+// [Status.SetCompletion]. On success, an explicit completion is used, then
+// [RowSuccess]. Row states do not bubble up to the header.
+func (s *Status) headerState(kind resultKind) RowState {
+	switch kind {
+	case kindFailure:
+		return RowError
+	case kindCancel:
+		return RowWarning
+	}
 	s.mu.Lock()
 	comp := s.completion
 	s.mu.Unlock()
 	if comp != nil {
 		return *comp
-	}
-	if fnErr != nil {
-		return RowError
 	}
 	return RowSuccess
 }
@@ -337,11 +354,11 @@ func (s *Status) renderPlainTable(cfg *statusConfig) string {
 //
 // Example:
 //
-//	return c.Status(func(st *Status) error {
+//	return c.Status(func(ctx context.Context, st *Status) error {
 //	    st.Row("build").Set("compiling").Success()
 //	    return nil
 //	}, WithTitle("Deploy"))
-func (c *Context) Status(fn func(*Status) error, opts ...StatusOption) error {
+func (c *Context) Status(fn func(context.Context, *Status) error, opts ...StatusOption) error {
 	cfg := &statusConfig{spinnerType: SpinnerDots()}
 	var errs ConfigErrors
 	for i, opt := range opts {
@@ -353,44 +370,49 @@ func (c *Context) Status(fn func(*Status) error, opts ...StatusOption) error {
 			errs.AddErr(err)
 		}
 	}
+	if fn == nil {
+		errs.AddErr(fmt.Errorf("%w: status callback is nil", ErrInvalidOption))
+	}
 	if errs.HasIssues() {
 		return &errs
 	}
+
+	parent, ctx, cancel, err := c.startOperation()
+	if err != nil {
+		return err
+	}
+	defer cancel()
 
 	handle := &Status{
 		headerTitle: cfg.title,
 		icons:       cfg.icons,
 		start:       time.Now(),
 	}
+	box := newErrBox()
+	go func() {
+		box.deliver(fn(ctx, handle))
+	}()
 
-	// Non-TTY path: print title once then run fn; append final row table.
-	if !c.io.IsStderrTTY() {
-		if cfg.title != "" {
-			if _, err := fmt.Fprintln(c.io.ErrOut, cfg.title); err != nil {
-				return err
-			}
-		}
-		fnErr := fn(handle)
-		if table := handle.renderPlainTable(cfg); table != "" {
-			if _, wErr := fmt.Fprint(c.io.ErrOut, table); wErr != nil && fnErr == nil {
-				return wErr
-			}
-		}
-		return fnErr
+	delay := defaultSpinnerDelay
+	if cfg.delaySet {
+		delay = cfg.delay
 	}
 
-	var (
-		fnErr  error
-		fnDone sync.WaitGroup
-	)
-	fnDone.Go(func() {
-		fnErr = fn(handle)
-	})
+	// Non-TTY path: print title once, run fn, then the plain table.
+	if !c.io.IsStderrTTY() {
+		return c.finishPlainStatus(handle, cfg, parent, ctx, box)
+	}
+
+	fnErr, ready := waitLive(ctx, box, delay)
+	if ready {
+		return c.finishStatus(handle, cfg, parent, ctx, fnErr)
+	}
 
 	rt := c.app.Theme()
 	info := rt.Style(theme.StatusInfo)
 	activeStyle := rt.Style(theme.StatusActive)
 	model := newStatusModel(
+		c,
 		spinner.New(
 			spinner.WithSpinner(spinner.Spinner(cfg.spinnerType)),
 			spinner.WithStyle(info),
@@ -400,35 +422,55 @@ func (c *Context) Status(fn func(*Status) error, opts ...StatusOption) error {
 		info,
 		activeStyle,
 		rt,
-		&fnDone,
-		&fnErr,
+		parent,
+		ctx,
+		cancel,
+		box,
 	)
+	final, sink, runErr := c.runTea(cancel, model)
+	return c.settleTea(parent, ctx, cancel, box, final, sink, runErr)
+}
 
-	final, runErr := tea.NewProgram(
-		model,
-		tea.WithContext(c),
-		tea.WithOutput(c.io.RawErrOut()),
-		tea.WithInput(c.io.RawIn()),
-	).Run()
-
-	// Always wait for fn, including on interrupt / program kill, so Status
-	// never returns while the worker is still running.
-	fnDone.Wait()
-
-	if fnErr != nil {
-		return fnErr
-	}
-	if m, ok := final.(statusModel); ok && m.err != nil {
-		return m.err
-	}
-	switch {
-	case errors.Is(runErr, tea.ErrInterrupted):
-		return context.Canceled
-	case errors.Is(runErr, tea.ErrProgramKilled):
-		if cerr := c.Err(); cerr != nil {
-			return cerr
+func (c *Context) finishPlainStatus(handle *Status, cfg *statusConfig, parent, op context.Context, box *errBox) error {
+	if cfg.title != "" {
+		if _, err := fmt.Fprintln(c.io.ErrOut, cfg.title); err != nil {
+			fnErr := box.wait()
+			handle.close()
+			result, _ := classifyDisplay(fnErr, err, parent.Err(), op.Err())
+			return result
 		}
-		return context.Canceled
 	}
-	return runErr
+	fnErr := box.wait()
+	return c.finishStatus(handle, cfg, parent, op, fnErr)
+}
+
+func (c *Context) finishStatus(handle *Status, cfg *statusConfig, parent, op context.Context, fnErr error) error {
+	handle.close()
+	parentErr, opErr := parent.Err(), op.Err()
+	result, kind := classifyDisplay(fnErr, nil, parentErr, opErr)
+	var b strings.Builder
+	if table := handle.renderPlainTable(cfg); table != "" {
+		b.WriteString(table)
+	}
+	if kind == kindSuccess && cfg.success != "" && cfg.success != cfg.title {
+		b.WriteString(cfg.success)
+		b.WriteByte('\n')
+	}
+	if kind == kindCancel {
+		b.WriteString("Canceled\n")
+	}
+	if b.Len() > 0 {
+		if _, wErr := fmt.Fprint(c.io.ErrOut, b.String()); wErr != nil {
+			return classifyFirst(fnErr, wErr, parentErr, opErr)
+		}
+	}
+	if kind == kindCancel {
+		c.noteDisplayedCancel(result)
+	}
+	return result
+}
+
+func classifyFirst(fnErr, writeErr, parentErr, opErr error) error {
+	result, _ := classifyDisplay(fnErr, writeErr, parentErr, opErr)
+	return result
 }

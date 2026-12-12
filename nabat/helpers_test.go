@@ -23,8 +23,14 @@ package nabat
 
 import (
 	"bytes"
+	"os"
 	"testing"
 )
+
+func TestMain(m *testing.M) {
+	useProcessSignals = false
+	os.Exit(m.Run())
+}
 
 // testIO returns an IOStreams bundle backed by three independent buffers.
 // Use it for every internal test that needs to assert on captured output:

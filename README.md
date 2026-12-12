@@ -102,7 +102,7 @@ Read more in the [Brand Story](#brand-story) and the [design contract](DESIGN.md
 - **Styled help and version.** `--help` / `-h` is on by default. Version is opt-in with `WithVersion`.
 - **Shell completion.** Bash, Zsh, Fish, PowerShell: one line with `WithCompletion()`.
 - **Semantic output.** `c.Success`, `c.Warn`, `c.Error`, `c.Info` write to the right stream and use the theme.
-- **Structured output.** `c.Table`, `c.List`, `c.Tree`, `c.JSON`, `c.YAML`, `c.TOML`, `c.Encode`, `c.Highlight`, `c.Markdown`, `c.ProgressBar`.
+- **Structured output.** `c.Table`, `c.List`, `c.Tree`, `c.JSON`, `c.YAML`, `c.TOML`, `c.Encode`, `c.Highlight`, `c.Markdown`, `c.Progress`.
 - **Interactive layer.** `c.Spinner`, `c.Status`, `c.Confirm`, and `c.Form` on [Huh](https://pkg.go.dev/charm.land/huh/v2). Seed with `WithInitial` / `WithPrefill`; non-interactive paths use `WithDefault`.
 - **Product chrome.** `c.Fields` for aligned key/value blocks and `c.Badge` for status chips.
 - **Twelve built-in themes.** Catppuccin, Dracula, Gruvbox, Nord, Solarized, and the Nabat brand theme, among others. Use `c.Theme()`, `c.Style()`, and `c.Render()` from a RunFunc.
@@ -828,14 +828,22 @@ _ = c.Highlight(code, "go")                         // same as PrintHighlight
 c.Markdown("# Hello\nworld")     // rendered Markdown to stdout
 ```
 
-**Progress bar:**
+**Progress:**
 
 ```go
-bar, _ := c.ProgressBar(100, nabat.WithProgressBarWidth(40))
-for i := range 100 {
-    bar.Set(i + 1)
-}
-bar.Done()
+err := c.Progress(len(files), func(ctx context.Context, p *nabat.Progress) error {
+    for _, file := range files {
+        if err := ctx.Err(); err != nil {
+            return err
+        }
+        p.SetDetail(file.Name())
+        if err := process(ctx, file); err != nil {
+            return err
+        }
+        p.Increment()
+    }
+    return nil
+}, nabat.WithTitle("Processing files"), nabat.WithProgressWidth(40))
 ```
 
 ### Interactive Output
@@ -848,23 +856,23 @@ The spinner uses a lightweight ANSI rewrite (not Bubble Tea), so short-lived
 work never leaks terminal capability-probe replies onto the next shell prompt.
 
 Animation starts only after a short delay (default **200ms**; override with
-`WithSpinnerDelay`). If work finishes before the delay, Spinner prints a static
+`WithDelay`). If work finishes before the delay, Spinner prints a static
 success or error line on stderr and never animates.
 
 ```go
-err := c.Spinner(func(sp *nabat.Spinner) error {
+err := c.Spinner(func(ctx context.Context, sp *nabat.Spinner) error {
     time.Sleep(500 * time.Millisecond)
-    sp.SetText("Building image...")
+    sp.SetTitle("Building image...")
     time.Sleep(800 * time.Millisecond)
-    sp.SetText("Rolling out pods...")
-    return nil
+    sp.SetTitle("Rolling out pods...")
+    return upload(ctx)
 }, nabat.WithTitle("Connecting to cluster..."),
    nabat.WithSpinnerType(nabat.SpinnerDots()),
-   nabat.WithSpinnerDelay(200*time.Millisecond),
+   nabat.WithDelay(200*time.Millisecond),
 )
 ```
 
-`SetText` updates the header title while the work runs. The header shows a
+`SetTitle` updates the header while the work runs. The header shows a
 check icon on success and an x on error when done.
 
 In non-TTY environments (CI, piped output) the title is printed once as a
@@ -879,10 +887,13 @@ batch work where each item needs its own status.
 Basic usage:
 
 ```go
-err := c.Status(func(st *nabat.Status) error {
+err := c.Status(func(ctx context.Context, st *nabat.Status) error {
     for _, m := range migrations {
+        if err := ctx.Err(); err != nil {
+            return err
+        }
         row := st.Row(m.Version).Label(m.Name).Set("Applying")
-        if err := run(m); err != nil {
+        if err := run(ctx, m); err != nil {
             row.Set(err.Error()).Error()
             return err
         }
@@ -1554,7 +1565,7 @@ block-beta
     block:output["Output and Interaction"]
         semantic["Semantic: Success, Warn, Error, Info"]
         structured["Structured: Table, List, Tree, JSON, YAML, TOML"]
-        interactive["Interactive: Spinner, Status, Confirm, Form, ProgressBar"]
+        interactive["Interactive: Spinner, Status, Confirm, Form, Progress"]
     end
     block:config["Config, Command, and Resolution"]
         appConfig["App config (functional options)"]

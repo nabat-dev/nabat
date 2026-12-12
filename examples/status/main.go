@@ -65,7 +65,7 @@ func main() {
 			nabat.WithRun(runEvents),
 		),
 
-		// Header-only: the simple Spinner with SetText updates, no rows.
+		// Header-only: the simple Spinner with SetTitle updates, no rows.
 		nabat.WithCommand("deploy",
 			nabat.WithDescription("Simulate a phased deploy (header-only Spinner)"),
 			nabat.WithRun(runDeploy),
@@ -98,7 +98,7 @@ func runMigrate(c *nabat.Context) error {
 		{"20240301", "rename_status_column", 250 * time.Millisecond, true},
 	}
 
-	return c.Status(func(st *nabat.Status) error {
+	return c.Status(func(_ context.Context, st *nabat.Status) error {
 		for _, m := range migrations {
 			row := st.Row(m.version).Label(m.name).Set("Applying")
 
@@ -134,7 +134,7 @@ func runUpload(c *nabat.Context) error {
 		{"backup-2026.sql", 12, 900 * time.Millisecond, true},
 	}
 
-	return c.Status(func(st *nabat.Status) error {
+	return c.Status(func(_ context.Context, st *nabat.Status) error {
 		var wg sync.WaitGroup
 		var mu sync.Mutex
 		var firstErr error
@@ -189,7 +189,7 @@ func runHealthCheck(c *nabat.Context) error {
 		{"object-store", "https://s3.example.com", 300 * time.Millisecond, "ok"},
 	}
 
-	return c.Status(func(st *nabat.Status) error {
+	return c.Status(func(_ context.Context, st *nabat.Status) error {
 		var wg sync.WaitGroup
 		var hasWarn, hasError bool
 		var mu sync.Mutex
@@ -257,7 +257,7 @@ func runEvents(c *nabat.Context) error {
 		{"uid-4", "deployment/metrics", "Started", "container started", 300 * time.Millisecond, nabat.RowSuccess},
 	}
 
-	return c.Status(func(st *nabat.Status) error {
+	return c.Status(func(_ context.Context, st *nabat.Status) error {
 		for _, ev := range events {
 			time.Sleep(ev.delay)
 			row := st.Row(ev.uid).Label(ev.object).Set(ev.reason, ev.message)
@@ -278,18 +278,18 @@ func runEvents(c *nabat.Context) error {
 }
 
 // runDeploy demonstrates the simple header-only Spinner: a single animated
-// line with SetText updates and no rows. Use this when you just need "working"
+// line with SetTitle updates and no rows. Use this when you just need "working"
 // feedback without tracking individual items.
 func runDeploy(c *nabat.Context) error {
-	return c.Spinner(func(sp *nabat.Spinner) error {
+	return c.Spinner(func(_ context.Context, sp *nabat.Spinner) error {
 		time.Sleep(500 * time.Millisecond)
-		sp.SetText("Building image...")
+		sp.SetTitle("Building image...")
 		time.Sleep(800 * time.Millisecond)
-		sp.SetText("Pushing image...")
+		sp.SetTitle("Pushing image...")
 		time.Sleep(600 * time.Millisecond)
-		sp.SetText("Rolling out pods...")
+		sp.SetTitle("Rolling out pods...")
 		time.Sleep(700 * time.Millisecond)
-		sp.SetText("Done")
+		sp.SetTitle("Done")
 		return nil
 	}, nabat.WithTitle("Connecting to cluster..."))
 }

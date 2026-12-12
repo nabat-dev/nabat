@@ -27,21 +27,26 @@ import (
 	"nabat.dev/theme"
 )
 
-// Context is the per-invocation runtime passed to each [RunFunc]. It holds
-// resolved args and flags, raw positionals, the virtual working directory,
-// and the parent [App]. Use [Context.Bind] or [BindAs] to read values. It
-// implements [context.Context] by delegating to the context from [App.Run].
-// Not safe for concurrent use; do not retain it after the [RunFunc] returns.
+// Context is what each [RunFunc] receives: args, flags, the working directory,
+// and the parent [App]. Read values with [Context.Bind] or [BindAs]. It
+// forwards [context.Context] to the context from [App.Run]. Do not share it
+// across goroutines or keep it after the handler returns.
 type Context struct {
 	ctx context.Context
 	app *App
 	cmd *cobra.Command
 
-	// io is the same [IOStreams] bundle held on the parent [App].
-	// Read it via [Context.IO]. Convenience methods on Context (Print, Success,
-	// Warn, Error, JSON, ProgressBar, ...) route through stdout and stderr and
-	// inherit their sticky-error and color policy.
+	// io is the parent [App]'s [IOStreams]. Use [Context.IO]. Print, Success,
+	// Warn, Error, JSON, and Progress write through it and follow its color rules.
 	io *IOStreams
+
+	// cancelCommand cancels this run's command context. It is nil on a bare
+	// Context, so Ctrl+C then cancels only the current operation.
+	cancelCommand context.CancelFunc
+
+	// displayedCancel is the cancel error this run already printed. The default
+	// printer hides that error once, and only for this run.
+	displayedCancel error
 
 	logger          *slog.Logger
 	args            []string
@@ -87,9 +92,8 @@ func (c *Context) Value(key any) any {
 	return c.ctx.Value(key)
 }
 
-// Context returns the underlying [context.Context]. Use it as the parent when
-// deriving a context for [Context.SetContext]; never pass c itself (that would
-// create an infinite delegation cycle).
+// Context returns the underlying [context.Context]. Derive from this when
+// calling [Context.SetContext]. Passing c itself loops forever.
 func (c *Context) Context() context.Context {
 	if c == nil || c.ctx == nil {
 		return context.Background()
@@ -97,9 +101,9 @@ func (c *Context) Context() context.Context {
 	return c.ctx
 }
 
-// SetContext replaces the underlying [context.Context]. Use in [App.OnPreRun]
-// or [Command.OnPreRun] to propagate request-scoped values. Always derive from
-// [Context.Context], not from c itself. [Context.Dir] is unchanged.
+// SetContext replaces the underlying [context.Context]. Use it from
+// [App.OnPreRun] or [Command.OnPreRun] to attach request values. Derive from
+// [Context.Context], not from c. [Context.Dir] stays as it is.
 //
 // Example:
 //
@@ -108,19 +112,26 @@ func (c *Context) SetContext(ctx context.Context) {
 	c.ctx = ctx
 }
 
-// Args returns a copy of the positional arguments before any "--".
-// The returned slice is always non-nil; iterate or take len without a nil check.
-// Arguments after "--" are accessible via [Context.Passthrough].
+// Args returns a copy of the positionals before "--". The slice is never nil.
+// Tokens after "--" are in [Context.Passthrough].
+//
+// Example:
+//
+//	for _, name := range c.Args() {
+//	    fmt.Println(name)
+//	}
 func (c *Context) Args() []string {
 	out := make([]string, 0, len(c.args))
 	return append(out, c.args...)
 }
 
-// Passthrough returns a copy of the tokens that appeared after "--", or an empty
-// slice when none did. The returned slice is always non-nil. Use
-// [Context.HasPassthrough] to tell whether "--" appeared on the command line at
-// all (including with no tokens after it). Declare passthrough support on the
-// command with [WithPassthrough] to document it in help output.
+// Passthrough returns a copy of the tokens after "--", or an empty slice.
+// The slice is never nil. [Context.HasPassthrough] reports whether "--" was
+// present at all. Declare it with [WithPassthrough] so help mentions it.
+//
+// Example:
+//
+//	return run(c.Passthrough())
 func (c *Context) Passthrough() []string {
 	out := make([]string, 0, len(c.passthroughArgs))
 	return append(out, c.passthroughArgs...)
@@ -137,10 +148,14 @@ func (c *Context) IsInteractive() bool {
 	return c.interactive
 }
 
-// Explicit reports whether the named arg or flag was provided via the command
-// line, environment variable, or interactive prompt, as opposed to using only a
-// registered default.
-// Use it when handler logic must distinguish "user supplied" from "default".
+// Explicit reports whether the user set this arg or flag on the command line,
+// in the environment, or at a prompt. A registered default alone does not count.
+//
+// Example:
+//
+//	if format == "json" && !c.Explicit("output") {
+//	    format = "table"
+//	}
 func (c *Context) Explicit(name string) bool {
 	if c == nil {
 		return false
@@ -157,9 +172,8 @@ func (c *Context) IO() *IOStreams {
 	return c.io
 }
 
-// discardLogger is a no-op logger returned by [Context.Logger] when no logger
-// has been installed. Returning a discard logger keeps library code that grabs
-// c.Logger() from accidentally writing to the process-wide slog default.
+// discardLogger is what [Context.Logger] returns when none was set, so callers
+// do not write to the process-wide slog default.
 var discardLogger = slog.New(slog.DiscardHandler)
 
 // Logger returns the structured logger for this invocation (extension,
@@ -173,6 +187,10 @@ func (c *Context) Logger() *slog.Logger {
 
 // Theme returns the app's resolved theme for this invocation.
 // It matches [App.Theme] on the parent app.
+//
+// Example:
+//
+//	name := c.Theme().Name()
 func (c *Context) Theme() theme.ResolvedTheme {
 	if c == nil || c.app == nil {
 		return theme.ResolvedTheme{}
@@ -186,9 +204,12 @@ func (c *Context) Style(tok theme.Token) lipgloss.Style {
 	return c.Theme().Style(tok)
 }
 
-// Render styles s with the lipgloss style for tok and returns the result.
-// NO_COLOR and non-TTY stripping remain the responsibility of the IO writers
-// that eventually print the string; Render itself always applies the theme.
+// Render returns s styled with tok. Writers drop that color for NO_COLOR and
+// when the output is not a TTY.
+//
+// Example:
+//
+//	c.Printf("%s\n", c.Render(theme.StatusSuccess, "No changes."))
 func (c *Context) Render(tok theme.Token, s string) string {
 	return c.Style(tok).Render(s)
 }
@@ -220,6 +241,9 @@ func (a *App) newContext(cmd *cobra.Command, args []string) (*Context, error) {
 		values:          map[string]any{},
 		set:             map[string]bool{},
 		interactive:     a.io.IsInteractive(),
+	}
+	if cancel, ok := goCtx.Value(commandCancelKey{}).(context.CancelFunc); ok {
+		ctx.cancelCommand = cancel
 	}
 	if attached, ok := dirFromContext(goCtx); ok {
 		ctx.dir = attached

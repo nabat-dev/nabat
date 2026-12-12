@@ -903,21 +903,15 @@ Alternative spinner shapes are implementation options rather than brand identity
 
 ---
 
-## 18. Progress Bar
+## 18. Progress
 
-`Context.ProgressBar` represents finite progress.
+`Context.Progress` represents a finite number of steps. The callback does the work and receives a child of the command context. Nabat draws the bar and reports the result.
 
 It writes to stderr so it does not corrupt piped stdout.
 
-When stderr is a TTY:
+When stderr is a TTY, the bar appears after a short delay and updates in place. Reaching the total does not finish the callback. Ctrl+C cancels the command, waits for the callback, and replaces the bar with one cancellation line.
 
-- it renders progress in place;
-- theme styling may be applied.
-
-When stderr is not a TTY:
-
-- it emits stable textual progress such as `[current/total]`;
-- it does not rely on terminal rewriting.
+When stderr is not a TTY, Nabat prints a title once when one was set, then one final line. It does not log each update and it does not emit cursor escapes.
 
 Progress must remain readable without animation. Finite progress, stderr ownership, and a stable non-TTY form are the contract. Exact themed colors are an implementation of that contract, not a second palette.
 

@@ -77,7 +77,7 @@ it.
 │  Semantic (Success, Warn, Error, Info, Print)             │
 │  Structured (Table, List, Tree, JSON, YAML, TOML,        │
 │    Encode, Highlight)                                     │
-│  Progress (ProgressBar)                                   │
+│  Progress                                                 │
 │  Interactive (Spinner, Confirm, Form)                     │
 │  Custom help rendering (markdown via Glamour)             │
 ├──────────────────────────────────────────────────────────┤

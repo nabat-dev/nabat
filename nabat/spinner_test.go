@@ -39,7 +39,7 @@ func TestSpinnerRunsFnWhenStderrNotTTY(t *testing.T) {
 	ran := false
 	app := MustNew("test", WithIO(io))
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		return c.Spinner(func(_ *Spinner) error {
+		return c.Spinner(func(_ context.Context, _ *Spinner) error {
 			ran = true
 			return nil
 		}, WithTitle("Building"))
@@ -51,26 +51,26 @@ func TestSpinnerRunsFnWhenStderrNotTTY(t *testing.T) {
 		"the initial title must be printed to ErrOut in the non-TTY path")
 }
 
-// TestSpinnerSetTextIsNoOpInFallback asserts that calling [Spinner.SetText]
+// TestSpinnerSetTitleIsNoOpInFallback asserts that calling [Spinner.SetTitle]
 // inside fn does not panic and does not produce extra output on ErrOut when
 // stderr is not a terminal.
-func TestSpinnerSetTextIsNoOpInFallback(t *testing.T) {
+func TestSpinnerSetTitleIsNoOpInFallback(t *testing.T) {
 	t.Parallel()
 
 	io, _, _, stderr := testIO()
 
 	app := MustNew("test", WithIO(io))
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		return c.Spinner(func(sp *Spinner) error {
-			sp.SetText("Step 2")
-			sp.SetText("Step 3")
+		return c.Spinner(func(_ context.Context, sp *Spinner) error {
+			sp.SetTitle("Step 2")
+			sp.SetTitle("Step 3")
 			return nil
 		}, WithTitle("Step 1"))
 	}))
 
 	require.NoError(t, Run(t, app, []string{"run"}))
 
-	// Only the initial title should appear; SetText updates are silent.
+	// Only the initial title should appear; SetTitle updates are silent.
 	out := stderr.String()
 	assert.Equal(t, 1, strings.Count(out, "\n"),
 		"only one line (the initial title) should be written to ErrOut")
@@ -90,7 +90,7 @@ func TestSpinnerPropagatesFnError(t *testing.T) {
 	app := MustNew("test", WithIO(io))
 	var got error
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		got = c.Spinner(func(_ *Spinner) error {
+		got = c.Spinner(func(_ context.Context, _ *Spinner) error {
 			return sentinel
 		}, WithTitle("Building"))
 		return nil
@@ -112,7 +112,7 @@ func TestSpinnerAggregatesOptionErrors(t *testing.T) {
 	app := MustNew("test", WithIO(io))
 	var got error
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		got = c.Spinner(func(_ *Spinner) error { return nil }, nil)
+		got = c.Spinner(func(_ context.Context, _ *Spinner) error { return nil }, nil)
 		return nil
 	}))
 
@@ -126,21 +126,21 @@ func TestSpinnerAggregatesOptionErrors(t *testing.T) {
 	assert.True(t, errors.Is(got, ErrNilOption))
 }
 
-// TestSpinnerSetTextConcurrentIsSafe asserts that concurrent calls to
-// [Spinner.SetText] from multiple goroutines are race-free. Run with -race.
-func TestSpinnerSetTextConcurrentIsSafe(t *testing.T) {
+// TestSpinnerSetTitleConcurrentIsSafe asserts that concurrent calls to
+// [Spinner.SetTitle] from multiple goroutines are race-free. Run with -race.
+func TestSpinnerSetTitleConcurrentIsSafe(t *testing.T) {
 	t.Parallel()
 
 	io, _, _, _ := testIO()
 
 	app := MustNew("test", WithIO(io))
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		return c.Spinner(func(sp *Spinner) error {
+		return c.Spinner(func(_ context.Context, sp *Spinner) error {
 			const goroutines = 16
 			var wg sync.WaitGroup
 			for i := range goroutines {
 				wg.Go(func() {
-					sp.SetText(strings.Repeat("x", i))
+					sp.SetTitle(strings.Repeat("x", i))
 				})
 			}
 			wg.Wait()
@@ -160,7 +160,7 @@ func TestSpinnerEmptyTitleSkipsFallbackLine(t *testing.T) {
 
 	app := MustNew("test", WithIO(io))
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		return c.Spinner(func(_ *Spinner) error { return nil })
+		return c.Spinner(func(_ context.Context, _ *Spinner) error { return nil })
 	}))
 
 	require.NoError(t, Run(t, app, []string{"run"}))
@@ -175,10 +175,10 @@ func TestSpinnerFastPathNoAnimation(t *testing.T) {
 		io, _, _, stderr := testTTYIO()
 		app := MustNew("test", WithIO(io))
 		app.MustCommand("run", WithRun(func(c *Context) error {
-			return c.Spinner(func(_ *Spinner) error {
+			return c.Spinner(func(_ context.Context, _ *Spinner) error {
 				time.Sleep(10 * time.Millisecond)
 				return nil
-			}, WithTitle("Quick"), WithSpinnerDelay(200*time.Millisecond))
+			}, WithTitle("Quick"), WithDelay(200*time.Millisecond))
 		}))
 		require.NoError(t, Run(t, app, []string{"run"}))
 
@@ -196,10 +196,10 @@ func TestSpinnerSlowPathAnimates(t *testing.T) {
 		io, _, _, stderr := testTTYIO()
 		app := MustNew("test", WithIO(io))
 		app.MustCommand("run", WithRun(func(c *Context) error {
-			return c.Spinner(func(_ *Spinner) error {
+			return c.Spinner(func(_ context.Context, _ *Spinner) error {
 				time.Sleep(150 * time.Millisecond)
 				return nil
-			}, WithTitle("Slow"), WithSpinnerDelay(20*time.Millisecond))
+			}, WithTitle("Slow"), WithDelay(20*time.Millisecond))
 		}))
 		require.NoError(t, Run(t, app, []string{"run"}))
 
@@ -210,18 +210,18 @@ func TestSpinnerSlowPathAnimates(t *testing.T) {
 	})
 }
 
-func TestSpinnerSetTextUpdatesHeader(t *testing.T) {
+func TestSpinnerSetTitleUpdatesHeader(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
 		io, _, _, stderr := testTTYIO()
 		app := MustNew("test", WithIO(io))
 		app.MustCommand("run", WithRun(func(c *Context) error {
-			return c.Spinner(func(sp *Spinner) error {
-				sp.SetText("Building")
+			return c.Spinner(func(_ context.Context, sp *Spinner) error {
+				sp.SetTitle("Building")
 				time.Sleep(80 * time.Millisecond)
 				return nil
-			}, WithTitle("Start"), WithSpinnerDelay(10*time.Millisecond))
+			}, WithTitle("Start"), WithDelay(10*time.Millisecond))
 		}))
 		require.NoError(t, Run(t, app, []string{"run"}))
 		assert.Contains(t, stderr.String(), "Building")
@@ -236,9 +236,9 @@ func TestSpinnerErrorShowsXIcon(t *testing.T) {
 		app := MustNew("test", WithIO(io))
 		var got error
 		app.MustCommand("run", WithRun(func(c *Context) error {
-			got = c.Spinner(func(_ *Spinner) error {
+			got = c.Spinner(func(_ context.Context, _ *Spinner) error {
 				return errors.New("boom")
-			}, WithTitle("Fail"), WithSpinnerDelay(200*time.Millisecond))
+			}, WithTitle("Fail"), WithDelay(200*time.Millisecond))
 			return nil
 		}))
 		require.NoError(t, Run(t, app, []string{"run"}))
@@ -255,14 +255,14 @@ func TestSpinnerDelayOptionZeroStartsImmediately(t *testing.T) {
 		io, _, _, stderr := testTTYIO()
 		app := MustNew("test", WithIO(io))
 		app.MustCommand("run", WithRun(func(c *Context) error {
-			return c.Spinner(func(_ *Spinner) error {
+			return c.Spinner(func(_ context.Context, _ *Spinner) error {
 				time.Sleep(50 * time.Millisecond)
 				return nil
-			}, WithTitle("Now"), WithSpinnerDelay(0))
+			}, WithTitle("Now"), WithDelay(0))
 		}))
 		require.NoError(t, Run(t, app, []string{"run"}))
 		assert.Contains(t, stderr.String(), "\r",
-			"WithSpinnerDelay(0) must start animation immediately")
+			"WithDelay(0) must start animation immediately")
 	})
 }
 
@@ -273,13 +273,13 @@ func TestSpinnerNegativeDelayRejected(t *testing.T) {
 	app := MustNew("test", WithIO(io))
 	var got error
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		got = c.Spinner(func(_ *Spinner) error { return nil },
-			WithSpinnerDelay(-1))
+		got = c.Spinner(func(_ context.Context, _ *Spinner) error { return nil },
+			WithDelay(-1))
 		return nil
 	}))
 	require.NoError(t, Run(t, app, []string{"run"}))
 	require.Error(t, got)
-	assert.Contains(t, got.Error(), "WithSpinnerDelay")
+	assert.Contains(t, got.Error(), "WithDelay")
 }
 
 // failWriter always returns err from Write.
@@ -312,8 +312,8 @@ func TestSpinnerPropagatesLiveWriteError(t *testing.T) {
 		app := MustNew("test", WithIO(ios))
 		var got error
 		app.MustCommand("run", WithRun(func(c *Context) error {
-			got = c.Spinner(func(_ *Spinner) error { return nil },
-				WithTitle("Write"), WithSpinnerDelay(0))
+			got = c.Spinner(func(_ context.Context, _ *Spinner) error { return nil },
+				WithTitle("Write"), WithDelay(0))
 			return nil
 		}))
 		require.NoError(t, Run(t, app, []string{"run"}))
@@ -332,8 +332,8 @@ func TestSpinnerLiveWriteErrorPreservedWhenFinalWriteSucceeds(t *testing.T) {
 		app := MustNew("test", WithIO(ios))
 		var got error
 		app.MustCommand("run", WithRun(func(c *Context) error {
-			got = c.Spinner(func(_ *Spinner) error { return nil },
-				WithTitle("Write"), WithSpinnerDelay(0))
+			got = c.Spinner(func(_ context.Context, _ *Spinner) error { return nil },
+				WithTitle("Write"), WithDelay(0))
 			return nil
 		}))
 		require.NoError(t, Run(t, app, []string{"run"}))
@@ -354,8 +354,8 @@ func TestSpinnerFnErrorPreferredOverWriteError(t *testing.T) {
 		app := MustNew("test", WithIO(ios))
 		var got error
 		app.MustCommand("run", WithRun(func(c *Context) error {
-			got = c.Spinner(func(_ *Spinner) error { return fnErr },
-				WithTitle("Write"), WithSpinnerDelay(0))
+			got = c.Spinner(func(_ context.Context, _ *Spinner) error { return fnErr },
+				WithTitle("Write"), WithDelay(0))
 			return nil
 		}))
 		require.NoError(t, Run(t, app, []string{"run"}))
@@ -364,21 +364,26 @@ func TestSpinnerFnErrorPreferredOverWriteError(t *testing.T) {
 	})
 }
 
+func replaceContext(c *Context) context.CancelFunc {
+	ctx, cancel := context.WithCancel(c.Context())
+	c.SetContext(ctx)
+	return cancel
+}
+
 func TestSpinnerContextCancellation(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
 		io, _, _, _ := testTTYIO()
-		ctx, cancel := context.WithCancel(t.Context())
 		app := MustNew("test", WithIO(io))
 		var got error
 		app.MustCommand("run", WithRun(func(c *Context) error {
-			c.SetContext(ctx)
-			got = c.Spinner(func(_ *Spinner) error {
+			cancel := replaceContext(c)
+			got = c.Spinner(func(ctx context.Context, _ *Spinner) error {
 				cancel()
-				time.Sleep(30 * time.Millisecond)
+				<-ctx.Done()
 				return nil
-			}, WithTitle("Cancel"), WithSpinnerDelay(0))
+			}, WithTitle("Cancel"), WithDelay(0))
 			return nil
 		}))
 		require.NoError(t, Run(t, app, []string{"run"}))

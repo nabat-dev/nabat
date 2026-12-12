@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -137,9 +138,8 @@ func defaultConfig() (*config, error) {
 	}, nil
 }
 
-// finalize resolves the theme against detected [theme.Capabilities]
-// during [New]. For a [theme.Theme], errors come from [theme.Theme.ResolveErr];
-// other [theme.Resolver] values have no error channel.
+// finalize resolves the theme during [New]. A [theme.Theme] reports errors
+// from [theme.Theme.ResolveErr]. Other resolvers do not.
 func (c *config) finalize() error {
 	caps := detectCapabilities(c.io, c.outProfile)
 
@@ -172,9 +172,8 @@ func (c *config) finalize() error {
 	return nil
 }
 
-// checkThemeRequirements validates core and [ExtensionWithRequirements]
-// token needs. Warns on [IOStreams.ErrOut] by default; fails [New] when
-// [WithStrictThemeRequirements] is set.
+// checkThemeRequirements checks core tokens and [ExtensionWithRequirements].
+// It warns on stderr, or fails [New] when [WithStrictThemeRequirements] is set.
 func (c *config) checkThemeRequirements() error {
 	reqs := append([]theme.Requirement(nil), theme.CoreRequirements()...)
 	for _, ext := range c.extensions {
@@ -213,26 +212,20 @@ func (c *config) validate() error {
 	return nil
 }
 
-// Option configures an [App] in [New] or [MustNew]. App-level options,
-// [RootOption] values, and [WithCommand] all satisfy Option.
-// A [CommandOption] that is not a [RootOption] (for example [WithHidden])
-// is a build error at the root; use it inside [WithCommand].
-// A nil Option yields [ErrNilOption].
+// Option configures an [App] in [New] or [MustNew]. [RootOption] and
+// [WithCommand] count. A [CommandOption] that is not a [RootOption], such as
+// [WithHidden], belongs inside [WithCommand]. Nil is [ErrNilOption].
 type Option interface {
 	applyToConfig(*config) error
 }
 
-// optionFn is the internal adapter that turns a func(*config) error into an
-// [Option]. App-level option constructors return optionFn(...) so they can
-// satisfy the Option interface without users having to declare a new struct
-// type per option.
+// optionFn turns a func(*config) error into an [Option].
 type optionFn func(*config) error
 
 func (f optionFn) applyToConfig(c *config) error { return f(c) }
 
-// AppOptions composes multiple [Option] values into one. Options apply in slice
-// order. A nil entry returns [ErrNilOption]; other failures come from the
-// individual options.
+// AppOptions joins options and applies them in order. A nil entry is
+// [ErrNilOption].
 func AppOptions(opts ...Option) Option {
 	return optionFn(func(c *config) error {
 		for i, o := range opts {
@@ -247,17 +240,15 @@ func AppOptions(opts ...Option) Option {
 	})
 }
 
-// WithTheme installs a built-in theme by name (see [nabat.dev/theme]).
-// Prefer theme constants such as [theme.Dracula]. Plain strings from flags
-// or env vars also work. Later [WithTheme] or [WithCustomTheme] calls win;
-// use [WithThemeOverride] for per-token tweaks.
+// WithTheme sets a built-in theme by name. Prefer constants such as
+// [theme.Dracula]. A plain string from a flag or env var also works. A later
+// [WithTheme] or [WithCustomTheme] wins. Use [WithThemeOverride] for one token.
 //
 // Example:
 //
 //	New("myctl", WithTheme(theme.Dracula))
 //
-// An unknown name fails and is joined into [*ConfigErrors] from [New],
-// with the list of available names.
+// An unknown name is a [*ConfigErrors] from [New] and lists the known names.
 func WithTheme(name string) Option {
 	return optionFn(func(c *config) error {
 		t, err := theme.Get(name)
@@ -269,15 +260,14 @@ func WithTheme(name string) Option {
 	})
 }
 
-// WithCustomTheme installs a programmatic [theme.Resolver].
-// A [theme.Theme] value works directly. Later [WithTheme] or
-// [WithCustomTheme] calls win; prefer [WithThemeOverride] for one-off tokens.
+// WithCustomTheme sets a [theme.Resolver]. A [theme.Theme] works as-is.
+// A later theme option wins. Prefer [WithThemeOverride] for one token.
 //
 // Example:
 //
 //	app, err := nabat.New("myctl", nabat.WithCustomTheme(acmeTheme))
 //
-// It returns [ErrNilOption] if r is nil.
+// A nil resolver is [ErrNilOption].
 func WithCustomTheme(r theme.Resolver) Option {
 	return optionFn(func(c *config) error {
 		if r == nil {
@@ -288,9 +278,9 @@ func WithCustomTheme(r theme.Resolver) Option {
 	})
 }
 
-// WithThemeOverride applies a per-token style on top of the active theme.
-// Later calls for the same token win. Overrides apply to every variant of a
-// [theme.Theme]; they are ignored for opaque [theme.Recipe] resolvers.
+// WithThemeOverride sets one token on the active theme. A later call for
+// the same token wins. This covers every variant of a [theme.Theme] and is
+// ignored for an opaque [theme.Recipe].
 //
 // Example:
 //
@@ -305,9 +295,8 @@ func WithThemeOverride(t theme.Token, s lipgloss.Style) Option {
 	})
 }
 
-// WithThemeOverrides applies several [theme.Override] values in order.
-// Same composition rules as [WithThemeOverride]. A nil entry returns
-// [ErrNilOption].
+// WithThemeOverrides applies [theme.Override] values in order, like
+// [WithThemeOverride]. A nil entry is [ErrNilOption].
 func WithThemeOverrides(overrides ...theme.Override) Option {
 	return optionFn(func(c *config) error {
 		for i, o := range overrides {
@@ -320,10 +309,8 @@ func WithThemeOverrides(overrides ...theme.Override) Option {
 	})
 }
 
-// WithStrictThemeRequirements turns missing theme-token warnings into a
-// hard [*ConfigErrors] failure from [New]. Without it, the App only prints
-// a diagnostic to stderr. Useful in tests; leave off in production if a
-// minimal theme is intentional.
+// WithStrictThemeRequirements makes a missing theme token fail [New] with
+// [*ConfigErrors]. Otherwise the app prints a warning on stderr.
 func WithStrictThemeRequirements() Option {
 	return optionFn(func(c *config) error {
 		c.strictThemeRequirements = true
@@ -331,11 +318,9 @@ func WithStrictThemeRequirements() Option {
 	})
 }
 
-// WithEnvPrefix sets the prefix prepended to the primary key from [WithEnv] on
-// each field.
-// Fields without [WithEnv] do not read the environment.
-// The value should include a trailing underscore when logical keys should read as
-// separate words (for example "MYAPP_" plus key "token" becomes MYAPP_TOKEN).
+// WithEnvPrefix sets the prefix for [WithEnv] keys. Fields without [WithEnv]
+// ignore the environment. Keep the trailing underscore: "MYAPP_" plus "token"
+// reads MYAPP_TOKEN.
 //
 // Example:
 //
@@ -347,11 +332,8 @@ func WithEnvPrefix(prefix string) Option {
 	})
 }
 
-// WithIO replaces the [App]'s [IOStreams] bundle. Tests typically build one
-// with [nabattest.NewIO] so they can capture output for assertions; production
-// code rarely needs to override the default ([NewSystemIO]).
-//
-// Passing nil returns [ErrNilOption].
+// WithIO replaces the app's [IOStreams]. Tests use [nabattest.NewIO].
+// Production usually keeps [NewSystemIO]. Nil is [ErrNilOption].
 //
 // Example:
 //
@@ -370,13 +352,9 @@ func WithIO(s *IOStreams) Option {
 	})
 }
 
-// WithErrorHandler replaces the default error rendering used by [App.Run] when
-// execution fails (after Cobra parsing and Nabat resolution). The handler
-// receives the same error returned by [App.Run]. When unset, Nabat prints a styled
-// "error:"
-// line and a styled "Run <command> --help for usage." hint to stderr.
-//
-// Passing a nil function returns [ErrNilOption].
+// WithErrorHandler replaces the stderr text from [App.Run]. The handler gets
+// the same error [App.Run] returns. The default is an "error:" line and
+// "Run <command> --help for usage." Nil is [ErrNilOption].
 func WithErrorHandler(fn func(error)) Option {
 	return optionFn(func(c *config) error {
 		if fn == nil {
@@ -387,9 +365,8 @@ func WithErrorHandler(fn func(error)) Option {
 	})
 }
 
-// WithLogger sets the [*slog.Logger] returned by [Context.Logger].
-// Without this or the logging extension, Logger discards records.
-// Nil returns [ErrNilOption].
+// WithLogger sets the logger from [Context.Logger]. Without this, or the
+// logging extension, records are discarded. Nil is [ErrNilOption].
 func WithLogger(l *slog.Logger) Option {
 	return optionFn(func(c *config) error {
 		if l == nil {
@@ -400,51 +377,39 @@ func WithLogger(l *slog.Logger) Option {
 	})
 }
 
-// App is the root CLI for one binary.
-// Construct it with [New] or [MustNew], declare commands with [WithCommand]
-// or [App.Command], and run with [App.Run].
+// App is the CLI for one binary. Build it with [New], add commands with
+// [WithCommand] or [App.Command], and start it with [App.Run].
 //
-// Register all commands and flags before [App.Run] or [App.RunArgs]. After
-// Run, further [App.Command] calls return [ErrRegistrationFrozen]. Concurrent
-// registration is not supported; the App is safe for concurrent use only
-// after registration finishes.
+// Register commands before [App.Run]. After that, [App.Command] returns
+// [ErrRegistrationFrozen]. Do not register from several goroutines.
 type App struct {
 	cfg *config
 
 	root *cobra.Command
 
-	// mu guards meta writes (command registration) and globalPreRun appends.
-	// Reads of both fields happen only after registrationFrozen is true, which
-	// establishes a happens-before edge, but the mutex catches the edge case
-	// where an extension goroutine outlives its Init call.
+	// mu guards meta and globalPreRun while commands are still being registered.
 	mu           sync.RWMutex
 	meta         map[*cobra.Command]*commandSpec
 	globalPreRun []func(*Context) error
 
-	// io is the bundled stdin/stdout/stderr plus terminal capability detection
-	// shared by every [Context] this App produces. Read it via [App.IO]
-	// (`app.IO().Out`, `app.IO().IsStdoutTTY()`) instead of touching
-	// os.Stdin/Stdout/Stderr directly. Override at construction with [WithIO].
+	// io is the shared stdin, stdout, and stderr. Read it with [App.IO].
+	// Set it with [WithIO].
 	io         *IOStreams
 	outProfile colorprofile.Profile
 
-	// registrationFrozen flips to true the first time [App.Run] / [App.RunArgs]
-	// fires. Once set, [App.Command] and [Command.Command] reject further
-	// registration with [ErrRegistrationFrozen]. The signal is one-shot and
-	// never reset; an App that has run may not register more commands.
+	// registrationFrozen is set on the first [App.Run]. Later [App.Command]
+	// calls return [ErrRegistrationFrozen].
 	registrationFrozen atomic.Bool
 }
 
-// addMeta stores the commandSpec for cmd. All registration paths go through
-// this helper so the mutex is always held on writes.
+// addMeta stores spec for cmd while holding the lock.
 func (a *App) addMeta(cmd *cobra.Command, spec *commandSpec) {
 	a.mu.Lock()
 	a.meta[cmd] = spec
 	a.mu.Unlock()
 }
 
-// rollbackCommand undoes [parent.AddCommand] and [App.addMeta] when a
-// [WithCommandInit] hook fails after the child was registered.
+// rollbackCommand undoes a child registration when [WithCommandInit] fails.
 func (a *App) rollbackCommand(parent, cmd *cobra.Command) {
 	parent.RemoveCommand(cmd)
 	a.mu.Lock()
@@ -452,10 +417,7 @@ func (a *App) rollbackCommand(parent, cmd *cobra.Command) {
 	a.mu.Unlock()
 }
 
-// globalHooks returns a snapshot of the global pre-run hooks. The snapshot
-// is safe to iterate without holding the lock; new hooks appended after the
-// snapshot is taken are not included, which is correct because
-// registrationFrozen is set before any invocation begins.
+// globalHooks copies the pre-run hooks so the caller can iterate without the lock.
 func (a *App) globalHooks() []func(*Context) error {
 	a.mu.RLock()
 	out := append([]func(*Context) error(nil), a.globalPreRun...)
@@ -463,12 +425,8 @@ func (a *App) globalHooks() []func(*Context) error {
 	return out
 }
 
-// AppSurface is the interface extensions interact with during [Extension.Init].
-// It is a strict subset of [*App]; extensions that reach outside it won't
-// compile, making the extension boundary enforceable by the type system.
-//
-// The [*App] type satisfies AppSurface, so existing code that holds a [*App]
-// can be passed wherever AppSurface is required.
+// AppSurface is what an extension sees in [Extension.Init]. It is a subset of
+// [*App], and [*App] implements it.
 type AppSurface interface {
 	// Command registration
 	Command(name string, opts ...CommandOption) (*Command, error)
@@ -484,24 +442,22 @@ type AppSurface interface {
 	Theme() theme.ResolvedTheme
 	SetLogger(l *slog.Logger)
 
-	// UnsafeRoot is the escape hatch for extensions that need to traverse or
-	// inspect the command tree (for example, man-page generation). Prefer the
-	// typed surface above for all standard use.
+	// UnsafeRoot is for extensions that walk the command tree, such as man
+	// pages. Prefer the methods above.
 	UnsafeRoot() *cobra.Command
 }
 
-// Extension adds subcommands, hooks, or a logger during [New] via
-// [WithExtension]. Init runs after help, version, and completion are wired.
-// Extensions may use [AppSurface.Command], [AppSurface.OnPreRun], and
-// [AppSurface.SetLogger], but must not modify the root or commands they
-// did not create. [fmt.Stringer] names the extension in errors.
+// Extension adds commands, hooks, or a logger during [New] via [WithExtension].
+// Init runs after help, version, and completion. Use [AppSurface], and do not
+// change the root or commands you did not create. [fmt.Stringer] names the
+// extension in errors.
 type Extension interface {
 	fmt.Stringer
 	Init(AppSurface) error
 }
 
-// AsExtension registers an inline extension that runs fn during [New].
-// Prefer [WithExtension] for packaged extensions. Nil fn returns [ErrNilOption].
+// AsExtension registers fn to run during [New]. Prefer [WithExtension] for a
+// packaged extension. Nil fn is [ErrNilOption].
 func AsExtension(name string, fn func(AppSurface) error) Option {
 	return optionFn(func(c *config) error {
 		if fn == nil {
@@ -521,16 +477,16 @@ func (e inlineExtension) String() string { return e.name }
 
 func (e inlineExtension) Init(a AppSurface) error { return e.fn(a) }
 
-// ExtensionWithRequirements is an [Extension] that declares theme tokens
-// it reads. [New] warns (or fails with [WithStrictThemeRequirements]) when
-// the active theme is missing those tokens.
+// ExtensionWithRequirements is an [Extension] that names the theme tokens it
+// reads. [New] warns, or fails under [WithStrictThemeRequirements], when those
+// tokens are missing.
 type ExtensionWithRequirements interface {
 	Extension
 	ThemeRequires() theme.Requirement
 }
 
-// WithExtension installs an [Extension] during [New], in declaration order.
-// Pass the (Extension, error) pair from constructors such as manpage.New.
+// WithExtension installs an [Extension] during [New], in order. Pass the pair
+// from constructors such as manpage.New.
 //
 // Example:
 //
@@ -539,8 +495,8 @@ type ExtensionWithRequirements interface {
 //	    WithExtension(logging.New()),
 //	)
 //
-// A non-nil constructor err is returned as-is. A nil ext returns
-// [ErrNilOption]. [Extension.Init] failures surface from [New].
+// A constructor error is returned as-is. A nil extension is [ErrNilOption].
+// [Extension.Init] errors come back from [New].
 func WithExtension(ext Extension, err error) Option {
 	return optionFn(func(c *config) error {
 		if err != nil {
@@ -554,48 +510,42 @@ func WithExtension(ext Extension, err error) Option {
 	})
 }
 
-// SetLogger sets the logger returned by [Context.Logger]. Prefer [WithLogger]
-// at construction. Nil resets to discard. Not safe for concurrent use; call
-// before [App.Run] (extensions typically set it from [Extension.Init]).
+// SetLogger sets the logger from [Context.Logger]. Prefer [WithLogger] when
+// constructing the app. Nil discards. Call it before [App.Run].
 func (a *App) SetLogger(l *slog.Logger) {
 	a.cfg.logger = l
 }
 
-// UnsafeRoot returns the root [*cobra.Command] for escape-hatch use
-// (completion generators, man-page traversal). Prefer [App.Command] and
-// App-level options for standard work.
+// UnsafeRoot returns the root [*cobra.Command]. Prefer [App.Command] for
+// normal work.
 func (a *App) UnsafeRoot() *cobra.Command {
 	return a.root
 }
 
-// Theme returns the immutable [theme.ResolvedTheme] from [WithTheme],
-// [WithCustomTheme], or the built-in default. Query by [theme.Token] or
-// accessors; do not read [App] internals.
+// Theme returns the resolved theme from [WithTheme], [WithCustomTheme], or
+// the default.
 func (a *App) Theme() theme.ResolvedTheme {
 	return a.cfg.resolvedTheme
 }
 
-// Name returns the app's name (the value passed to [New]).
+// Name returns the name passed to [New].
 func (a *App) Name() string {
 	return a.cfg.name
 }
 
-// EnvPrefix returns the App's configured env-variable prefix (set by
-// [WithEnvPrefix]; defaults to UPPER(name)+"_").
+// EnvPrefix returns the prefix from [WithEnvPrefix], or UPPER(name)+"_".
 func (a *App) EnvPrefix() string {
 	return a.cfg.envPrefix
 }
 
-// IO returns the stdin/stdout/stderr bundle and terminal capability detection
-// for this app. The result is never nil for a successfully constructed [App].
+// IO returns this app's streams. It is never nil after [New] succeeds.
 func (a *App) IO() *IOStreams {
 	return a.io
 }
 
-// NewBareContext returns a [*Context] with the app's [IOStreams] and theme,
-// but no resolved args, flags, or command. Use for themed helpers outside a
-// [RunFunc]. In tests prefer [nabattest.Context]. [Context.Dir] snapshots
-// the process working directory and stays empty if [os.Getwd] fails.
+// NewBareContext returns a [*Context] with this app's streams and theme, and
+// no command. Use it outside a [RunFunc]. Tests should use [nabattest.Context].
+// [Context.Dir] is the working directory, or empty if [os.Getwd] fails.
 func (a *App) NewBareContext() *Context {
 	if a == nil {
 		return nil
@@ -620,9 +570,9 @@ func (a *App) NewBareContext() *Context {
 	return ctx
 }
 
-// OnPreRun registers a global pre-run hook before every command handler
-// (before command-level preRun). [ErrHandled] skips the handler and remaining
-// hooks; [App.Run] returns nil. It returns [ErrNilOption] if fn is nil.
+// OnPreRun registers a hook that runs before every command handler.
+// [ErrHandled] skips the rest and [App.Run] returns nil. Nil fn is
+// [ErrNilOption].
 func (a *App) OnPreRun(fn func(*Context) error) error {
 	if fn == nil {
 		return fmt.Errorf("%w: OnPreRun: fn cannot be nil", ErrNilOption)
@@ -633,9 +583,8 @@ func (a *App) OnPreRun(fn func(*Context) error) error {
 	return nil
 }
 
-// New constructs an [App] with the given CLI name and options.
-// The name is the root command word and the default env prefix
-// (uppercased + "_") unless [WithEnvPrefix] overrides it.
+// New builds an [App]. name is the root command and the default env prefix
+// (uppercased plus "_") unless [WithEnvPrefix] sets one.
 //
 // Example:
 //
@@ -644,9 +593,8 @@ func (a *App) OnPreRun(fn func(*Context) error) error {
 //	    nabat.WithCommand("deploy", nabat.WithRun(deploy)),
 //	)
 //
-// It may return [ErrNilOption], [*ConfigErrors] (empty name, nil IO, and
-// similar), option/root config failures, flag registration errors, or
-// extension Init errors.
+// Errors include [ErrNilOption], [*ConfigErrors], bad options, flag
+// registration, and extension Init.
 func New(name string, opts ...Option) (*App, error) {
 	cfg, cfgErr := defaultConfig()
 	if cfgErr != nil {
@@ -725,18 +673,20 @@ func New(name string, opts ...Option) (*App, error) {
 		if err != nil {
 			return err
 		}
-		state := &runState{ctx: nctx}
+		current := cobraCmd.Context()
+		ownedCopy := cobraCmd != app.root && current == app.root.Context()
+		state := &runState{ctx: nctx, ownedCopy: ownedCopy, prior: current}
 		for _, fn := range app.globalHooks() {
 			if hookErr := fn(nctx); hookErr != nil {
 				if errors.Is(hookErr, ErrHandled) {
 					state.handled = true
-					cobraCmd.SetContext(context.WithValue(cobraCmd.Context(), runStateKey{}, state))
+					cobraCmd.SetContext(context.WithValue(current, runStateKey{}, state))
 					return nil
 				}
 				return hookErr
 			}
 		}
-		cobraCmd.SetContext(context.WithValue(cobraCmd.Context(), runStateKey{}, state))
+		cobraCmd.SetContext(context.WithValue(current, runStateKey{}, state))
 		return nil
 	}
 
@@ -794,9 +744,8 @@ func New(name string, opts ...Option) (*App, error) {
 	return app, nil
 }
 
-// registerPending walks a list of pending subcommand registrations, registers
-// each under the App's root, and recursively registers their nested children.
-// All registration errors aggregate into one [*ConfigErrors] return value.
+// registerPending registers pending subcommands under the root, including
+// nested children. Errors collect into one [*ConfigErrors].
 func (a *App) registerPending(regs []*commandReg) error {
 	if len(regs) == 0 {
 		return nil
@@ -918,11 +867,7 @@ func (a *App) renderMarkdown(content string) string {
 	return out
 }
 
-// MustNew is like [New] but panics on construction failure.
-// Use [New] when errors should propagate (tests and libraries).
-//
-// Panics if name is empty, any [Option] is nil, or any [WithCommand] /
-// extension registration aggregated by [New] fails.
+// MustNew is [New], but it panics on failure. Use [New] in tests and libraries.
 func MustNew(name string, opts ...Option) *App {
 	a, err := New(name, opts...)
 	if err != nil {
@@ -931,13 +876,10 @@ func MustNew(name string, opts ...Option) *App {
 	return a
 }
 
-// Command registers a subcommand under the app root.
-// On error, nothing is registered and the returned [*Command] is nil.
-// Prefer [WithCommand] inside [New] to aggregate many registration errors;
-// use [App.MustCommand] for panicking chains in main or tests.
-// It may return [ErrRegistrationFrozen], [ErrNilOption],
-// [ErrArgFlagNameCollision], or an error for an empty name or failed
-// option/flag finalization.
+// Command adds a subcommand under the root. On error nothing is registered.
+// Prefer [WithCommand] inside [New] when you want one combined error. It can
+// return [ErrRegistrationFrozen], [ErrNilOption], [ErrArgFlagNameCollision],
+// or a name or option error.
 func (a *App) Command(name string, opts ...CommandOption) (*Command, error) {
 	if a.registrationFrozen.Load() {
 		return nil, ErrRegistrationFrozen
@@ -945,8 +887,7 @@ func (a *App) Command(name string, opts ...CommandOption) (*Command, error) {
 	return a.newCommand(a.root, name, opts...)
 }
 
-// MustCommand is like [App.Command] but panics on failure.
-// Use in main or tests for chaining; a failure is a programmer bug.
+// MustCommand is [App.Command], but it panics. A panic here is a programmer bug.
 func (a *App) MustCommand(name string, opts ...CommandOption) *Command {
 	c, err := a.Command(name, opts...)
 	if err != nil {
@@ -955,19 +896,47 @@ func (a *App) MustCommand(name string, opts ...CommandOption) *Command {
 	return c
 }
 
-// Run parses [os.Args] and executes the matching command. ctx is the base
-// [context.Context] for each [RunFunc]. On failure it prints a styled error
-// and usage hint to stderr unless [WithErrorHandler] replaced that.
-// Failures include Cobra parse/usage errors and errors from arg/flag
-// resolution, validation, or the command handler.
-func (a *App) Run(ctx context.Context) error {
+// useProcessSignals is true in a real process. Tests turn it off because
+// [signal.Notify] inside a synctest bubble panics: the runtime signal
+// goroutine lives outside the bubble. A subprocess that must see SIGINT
+// or SIGTERM turns it back on before Run.
+var useProcessSignals = true
+
+// Run parses [os.Args] and runs the matching command. ctx is the parent for
+// each [RunFunc]. On failure it prints an error and a help hint, unless
+// [WithErrorHandler] is set.
+func (a *App) Run(ctx context.Context) error { //nolint:contextcheck // both branches derive from ctx; tests skip signal.Notify
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var signalCtx context.Context
+	var stopSignals context.CancelFunc
+	if useProcessSignals {
+		signalCtx, stopSignals = signal.NotifyContext(ctx, os.Interrupt)
+	} else {
+		signalCtx, stopSignals = context.WithCancel(ctx)
+	}
+	defer stopSignals()
+
+	commandCtx, cancelCommand := context.WithCancel(signalCtx)
+	defer cancelCommand()
+	commandCtx = context.WithValue(commandCtx, commandCancelKey{}, cancelCommand)
+
 	a.registrationFrozen.Store(true)
-	cmd, err := a.root.ExecuteContextC(ctx)
+	var selected *cobra.Command
+	defer func() { a.releaseRunContext(selected) }()
+
+	var err error
+	selected, err = a.root.ExecuteContextC(commandCtx)
+	// Defers have not run. Cleanup must not decide this result.
+	if err == nil {
+		err = commandCtx.Err()
+	}
 	if err != nil {
 		if a.cfg.errorHandler != nil {
 			a.cfg.errorHandler(err)
 		} else {
-			printCmd := cmd
+			printCmd := selected
 			if printCmd == nil {
 				printCmd = a.root
 			}
@@ -977,9 +946,30 @@ func (a *App) Run(ctx context.Context) error {
 	return err
 }
 
-// RunArgs is like [App.Run] but takes args instead of [os.Args].
-// In tests prefer [nabattest]. Errors and stderr behavior match [App.Run].
-// Not safe for concurrent use on the same App.
+// releaseRunContext drops the context Nabat put on the selected command.
+// An outside context is put back. The root is replaced on the next run.
+func (a *App) releaseRunContext(cmd *cobra.Command) {
+	if cmd == nil || cmd == a.root || cmd.Context() == nil {
+		return
+	}
+	current := cmd.Context()
+	if current == a.root.Context() {
+		cmd.SetContext(nil) //nolint:staticcheck // cobra clears a command context with nil
+		return
+	}
+	state, ok := current.Value(runStateKey{}).(*runState)
+	if !ok || state == nil {
+		return
+	}
+	if state.ownedCopy {
+		cmd.SetContext(nil) //nolint:staticcheck // cobra clears a command context with nil
+		return
+	}
+	cmd.SetContext(state.prior)
+}
+
+// RunArgs is [App.Run] with explicit args. Do not call it on the same [App]
+// from two goroutines.
 func (a *App) RunArgs(ctx context.Context, args ...string) error {
 	a.root.SetArgs(args)
 	defer a.root.SetArgs(nil)
@@ -988,6 +978,9 @@ func (a *App) RunArgs(ctx context.Context, args ...string) error {
 
 func (a *App) printError(cmd *cobra.Command, err error) {
 	if err == nil {
+		return
+	}
+	if _, same := inspectCancel(err, displayedCancel(cmd)); same {
 		return
 	}
 	out := &writer{w: a.io.ErrOut}
@@ -1004,10 +997,8 @@ func (a *App) printError(cmd *cobra.Command, err error) {
 	)
 }
 
-// formatUserError renders err for stderr. It strips a leading "nabat: "
-// package prefix from the outermost message when present, without walking
-// wrapped causes (those stay in the formatted string for ConfigErrors and
-// similar multi-issue values).
+// formatUserError drops a leading "nabat: " from the outer message. Wrapped
+// causes stay in the text.
 func formatUserError(err error) string {
 	msg := err.Error()
 	const prefix = "nabat: "
@@ -1017,22 +1008,23 @@ func formatUserError(err error) string {
 	return msg
 }
 
-// runStateKey is the context key for the per-invocation [runState].
+// runStateKey is the context key for [runState].
 type runStateKey struct{}
 
-// runState carries the per-invocation [Context] and the "global hook handled
-// the call" flag from the root [cobra.Command.PersistentPreRunE] down to
-// every command's [cobra.Command.RunE]. It travels via the Cobra command's
-// own [context.Context] so there is no separate map and no cleanup step.
+// commandCancelKey is the context key for this run's cancel function.
+type commandCancelKey struct{}
+
+// runState carries this run's [Context] from PersistentPreRunE to RunE.
+// ownedCopy and prior say how to restore the command context afterward.
 type runState struct {
-	ctx     *Context
-	handled bool
+	ctx       *Context
+	handled   bool
+	ownedCopy bool
+	prior     context.Context
 }
 
-// attachRunE wires cmd.RunE to the per-command pipeline (hooks, validation,
-// run, post-run). Global pre-run runs in root PersistentPreRunE, which also
-// builds the [Context]. [ErrHandled] from a global hook skips this pipeline;
-// commands with no handler or hooks print help.
+// attachRunE sets cmd.RunE. A global [ErrHandled] skips the handler. A command
+// with no handler and no hooks prints help.
 func (a *App) attachRunE(cmd *cobra.Command, spec *commandSpec) {
 	hasSpecHooks := len(spec.preRun) > 0 || len(spec.validations) > 0 || len(spec.postRun) > 0
 	cmd.RunE = func(cobraCmd *cobra.Command, args []string) error {

@@ -15,9 +15,9 @@
 package nabat
 
 import (
+	"context"
 	"fmt"
 	"strings"
-	"sync"
 
 	"charm.land/bubbles/v2/spinner"
 	"charm.land/lipgloss/v2"
@@ -28,9 +28,12 @@ import (
 	tea "charm.land/bubbletea/v2"
 )
 
-// statusDoneMsg carries the result of the worker function back to the
-// Bubble Tea event loop.
-type statusDoneMsg struct{ err error }
+// statusDoneMsg carries the classified callback result. Update freezes the
+// view and returns tea.Quit. The Ctrl+C key does not quit: that would render
+// before the callback finishes cleanup.
+type statusDoneMsg struct {
+	outcome teaOutcome
+}
 
 // statusModel is the Bubble Tea model for [Context.Status]. It manages an
 // optional animated header, column headers, live rows, and truncation when
@@ -40,16 +43,18 @@ type statusDoneMsg struct{ err error }
 // waits on fnDone and renders. That keeps interrupt paths from abandoning
 // the worker.
 type statusModel struct {
+	owner       *Context
 	spin        spinner.Model
 	handle      *Status
 	cfg         *statusConfig
 	titleStyle  lipgloss.Style
 	activeStyle lipgloss.Style
 	th          theme.ResolvedTheme
-	fnDone      *sync.WaitGroup
-	fnErr       *error
-	err         error
-	done        bool
+	parent      context.Context
+	op          context.Context
+	cancel      context.CancelFunc
+	box         *errBox
+	out         teaOutcome
 	height      int // terminal height from tea.WindowSizeMsg
 	width       int // terminal width from tea.WindowSizeMsg
 }
@@ -58,54 +63,69 @@ type statusModel struct {
 // after option validation. fnDone/fnErr are owned by Status; the model waits
 // on them to deliver [statusDoneMsg] without starting a second worker.
 func newStatusModel(
+	owner *Context,
 	spin spinner.Model,
 	handle *Status,
 	cfg *statusConfig,
 	titleStyle lipgloss.Style,
 	activeStyle lipgloss.Style,
 	th theme.ResolvedTheme,
-	fnDone *sync.WaitGroup,
-	fnErr *error,
+	parent, op context.Context,
+	cancel context.CancelFunc,
+	box *errBox,
 ) statusModel {
 	return statusModel{
+		owner:       owner,
 		spin:        spin,
 		handle:      handle,
 		cfg:         cfg,
 		titleStyle:  titleStyle,
 		activeStyle: activeStyle,
 		th:          th,
-		fnDone:      fnDone,
-		fnErr:       fnErr,
+		parent:      parent,
+		op:          op,
+		cancel:      cancel,
+		box:         box,
 	}
 }
 
+func (m statusModel) outcome() teaOutcome { return m.out }
+
 func (m statusModel) Init() tea.Cmd {
-	return tea.Batch(
-		m.spin.Tick,
-		func() tea.Msg {
-			m.fnDone.Wait()
-			err := error(nil)
-			if m.fnErr != nil {
-				err = *m.fnErr
-			}
-			return statusDoneMsg{err: err}
-		},
-	)
+	return tea.Batch(m.spin.Tick, m.wait)
+}
+
+func (m statusModel) wait() tea.Msg {
+	fnErr := m.box.wait()
+	m.handle.close()
+	parentErr := m.parent.Err()
+	opErr := m.op.Err()
+	result, kind := classifyDisplay(fnErr, nil, parentErr, opErr)
+	return statusDoneMsg{outcome: teaOutcome{
+		result:    result,
+		kind:      kind,
+		fnErr:     fnErr,
+		parentErr: parentErr,
+		opErr:     opErr,
+		finished:  true,
+	}}
 }
 
 func (m statusModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case statusDoneMsg:
-		m.err = msg.err
-		m.done = true
+		m.out = msg.outcome
 		return m, tea.Quit
 	case tea.WindowSizeMsg:
 		m.height = msg.Height
 		m.width = msg.Width
 		return m, nil
 	case tea.KeyPressMsg:
+		// Cancel the work and keep the program alive until the callback
+		// returns. tea.Quit here would flush a frame before cleanup finishes.
 		if msg.String() == "ctrl+c" {
-			return m, tea.Interrupt
+			m.owner.requestInterrupt(m.cancel)
+			return m, nil
 		}
 	}
 	var cmd tea.Cmd
@@ -117,18 +137,23 @@ func (m statusModel) View() tea.View {
 	snaps := m.handle.rowSnapshots()
 	var sb strings.Builder
 
-	// Header line (only when WithTitle was used).
-	hasTitle := m.cfg.title != ""
-	if hasTitle {
-		if m.done {
+	// Header line follows the live title. A success message replaces it only
+	// after a successful result.
+	title := sanitizeTTYText(m.handle.getTitle())
+	if m.out.finished && m.out.kind == kindSuccess && m.cfg.success != "" {
+		title = sanitizeTTYText(m.cfg.success)
+	}
+	if title != "" || (m.out.finished && m.out.kind != kindSuccess && m.cfg.title != "") {
+		if m.out.finished {
 			icon := m.completionIcon()
 			sb.WriteString(icon)
 			sb.WriteString(" ")
 		} else {
 			sb.WriteString(m.spin.View())
+			sb.WriteString(" ")
 		}
-		if t := sanitizeTTYText(m.handle.getTitle()); t != "" {
-			sb.WriteString(m.titleStyle.Render(t))
+		if title != "" {
+			sb.WriteString(m.titleStyle.Render(title))
 		}
 		sb.WriteString("\n")
 	}
@@ -206,6 +231,16 @@ func (m statusModel) View() tea.View {
 	return tea.NewView(sb.String())
 }
 
+func statusHeaderShown(handle *Status, cfg *statusConfig) bool {
+	if cfg != nil && cfg.title != "" {
+		return true
+	}
+	if handle == nil {
+		return false
+	}
+	return handle.getTitle() != ""
+}
+
 // visibleRows selects which rows to display when the total count exceeds the
 // available terminal lines. When priorities are set, higher-priority (lower
 // number) rows are kept visible. Without priorities, the most recently added
@@ -217,10 +252,10 @@ func (m statusModel) visibleRows(snaps []rowSnapshot) (visible []rowSnapshot, hi
 	// Reserve lines for header (if shown), column headers (if shown), summary,
 	// and a small margin.
 	reserve := 3
-	if m.cfg.title != "" {
+	if statusHeaderShown(m.handle, m.cfg) {
 		reserve++
 	}
-	if len(m.cfg.columns) > 0 {
+	if m.cfg != nil && len(m.cfg.columns) > 0 {
 		reserve++
 	}
 	maxRows := max(m.height-reserve, 1)
@@ -279,7 +314,7 @@ func (m statusModel) rowIcon(snap rowSnapshot, spinFrame string) string {
 
 // completionIcon returns the styled header icon for the completed state.
 func (m statusModel) completionIcon() string {
-	switch m.handle.completionState(m.err) {
+	switch m.handle.headerState(m.out.kind) {
 	case RowSuccess:
 		return m.th.Style(theme.StatusSuccess).Render(m.handle.icons.successIcon())
 	case RowError:

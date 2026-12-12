@@ -17,7 +17,6 @@ package nabat_test
 import (
 	"context"
 	"log/slog"
-	"strings"
 	"testing"
 
 	"charm.land/lipgloss/v2"
@@ -320,63 +319,52 @@ func TestMarkdownEmptyContentNoOutput(t *testing.T) {
 	assert.Empty(t, stdout.String())
 }
 
-func TestProgressBarNonTTYPrintsPlainLines(t *testing.T) {
+func TestProgressNonTTYCount(t *testing.T) {
 	t.Parallel()
 
-	io, _, _, stderr := nabattest.NewIO()
-	app := nabat.MustNew("test", nabat.WithIO(io))
-	app.MustCommand("run", nabat.WithRun(func(c *nabat.Context) error {
-		bar, err := c.ProgressBar(3)
-		if err != nil {
-			return err
-		}
-		bar.Increment()
-		bar.Increment()
-		bar.Done()
-		return nil
-	}))
-	require.NoError(t, nabattest.Run(t, app, []string{"run"}))
-	lines := strings.Split(strings.TrimSpace(stderr.String()), "\n")
-	assert.NotEmpty(t, lines)
-	for _, line := range lines {
-		assert.Regexp(t, `\[\d+/3\]`, line)
+	cases := []struct {
+		name   string
+		total  int
+		opts   []nabat.ProgressOption
+		update func(*nabat.Progress)
+		want   string
+	}{
+		{
+			name:  "two increments",
+			total: 3,
+			update: func(p *nabat.Progress) {
+				p.Increment()
+				p.Increment()
+			},
+			want: "2 / 3\n",
+		},
+		{name: "set clamps", total: 5, update: func(p *nabat.Progress) { p.Set(999) }, want: "5 / 5\n"},
+		{name: "add clamps", total: 3, update: func(p *nabat.Progress) { p.Add(100) }, want: "3 / 3\n"},
+		{
+			name:   "width does not change the count line",
+			total:  3,
+			opts:   []nabat.ProgressOption{nabat.WithProgressWidth(60)},
+			update: func(p *nabat.Progress) { p.Increment() },
+			want:   "1 / 3\n",
+		},
 	}
-}
-
-func TestProgressBarSetClampsToTotal(t *testing.T) {
-	t.Parallel()
-
-	io, _, _, stderr := nabattest.NewIO()
-	app := nabat.MustNew("test", nabat.WithIO(io))
-	app.MustCommand("run", nabat.WithRun(func(c *nabat.Context) error {
-		bar, err := c.ProgressBar(5)
-		if err != nil {
-			return err
-		}
-		bar.Set(999)
-		bar.Done()
-		return nil
-	}))
-	require.NoError(t, nabattest.Run(t, app, []string{"run"}))
-	assert.Contains(t, stderr.String(), "[5/5]")
-}
-
-func TestProgressBarAddClampsToTotal(t *testing.T) {
-	t.Parallel()
-
-	io, _, _, stderr := nabattest.NewIO()
-	app := nabat.MustNew("test", nabat.WithIO(io))
-	app.MustCommand("run", nabat.WithRun(func(c *nabat.Context) error {
-		bar, err := c.ProgressBar(3)
-		if err != nil {
-			return err
-		}
-		bar.Add(100)
-		bar.Done()
-		return nil
-	}))
-	require.NoError(t, nabattest.Run(t, app, []string{"run"}))
-	assert.Contains(t, stderr.String(), "[3/3]")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			io, _, stdout, stderr := nabattest.NewIO()
+			app := nabat.MustNew("test", nabat.WithIO(io))
+			app.MustCommand("run", nabat.WithRun(func(c *nabat.Context) error {
+				return c.Progress(tc.total, func(_ context.Context, p *nabat.Progress) error {
+					tc.update(p)
+					return nil
+				}, tc.opts...)
+			}))
+			require.NoError(t, nabattest.Run(t, app, []string{"run"}))
+			assert.Empty(t, stdout.String())
+			assert.Equal(t, tc.want, stderr.String())
+			assert.NotContains(t, stderr.String(), "\x1b")
+		})
+	}
 }
 
 func TestTableBorderStyleOptions(t *testing.T) {
@@ -546,31 +534,13 @@ func TestTreeWithNestedChildren(t *testing.T) {
 	assert.Contains(t, stdout.String(), "grandchild")
 }
 
-func TestProgressBarWithWidthOption(t *testing.T) {
-	t.Parallel()
-
-	io, _, _, stderr := nabattest.NewIO()
-	app := nabat.MustNew("test", nabat.WithIO(io))
-	app.MustCommand("run", nabat.WithRun(func(c *nabat.Context) error {
-		bar, err := c.ProgressBar(3, nabat.WithProgressBarWidth(60))
-		if err != nil {
-			return err
-		}
-		bar.Increment()
-		bar.Done()
-		return nil
-	}))
-	require.NoError(t, nabattest.Run(t, app, []string{"run"}))
-	assert.Contains(t, stderr.String(), "[1/3]")
-}
-
 func TestWithSpinnerTypeOption(t *testing.T) {
 	t.Parallel()
 
 	io, _, _, _ := nabattest.NewIO()
 	app := nabat.MustNew("test", nabat.WithIO(io))
 	app.MustCommand("run", nabat.WithRun(func(c *nabat.Context) error {
-		return c.Spinner(func(_ *nabat.Spinner) error {
+		return c.Spinner(func(_ context.Context, _ *nabat.Spinner) error {
 			return nil
 		}, nabat.WithTitle("working"), nabat.WithSpinnerType(nabat.SpinnerDots()))
 	}))
@@ -584,7 +554,7 @@ func TestSpinnerNonInteractive(t *testing.T) {
 	io, _, _, _ := nabattest.NewIO()
 	app := nabat.MustNew("test", nabat.WithIO(io))
 	app.MustCommand("test", nabat.WithRun(func(c *nabat.Context) error {
-		return c.Spinner(func(_ *nabat.Spinner) error {
+		return c.Spinner(func(_ context.Context, _ *nabat.Spinner) error {
 			called = true
 			return nil
 		}, nabat.WithTitle("loading"))
@@ -601,7 +571,7 @@ func TestSpinnerPropagatesError(t *testing.T) {
 	io, _, _, _ := nabattest.NewIO()
 	app := nabat.MustNew("test", nabat.WithIO(io))
 	app.MustCommand("test", nabat.WithRun(func(c *nabat.Context) error {
-		return c.Spinner(func(_ *nabat.Spinner) error {
+		return c.Spinner(func(_ context.Context, _ *nabat.Spinner) error {
 			return context.DeadlineExceeded
 		}, nabat.WithTitle("loading"))
 	}))
@@ -619,7 +589,7 @@ func TestSpinnerClosureCapturesContext(t *testing.T) {
 	app.MustCommand("test",
 		nabat.WithArg("env", "staging"),
 		nabat.WithRun(func(c *nabat.Context) error {
-			return c.Spinner(func(_ *nabat.Spinner) error {
+			return c.Spinner(func(_ context.Context, _ *nabat.Spinner) error {
 				env, err := c.BindAs[string]("env")
 				require.NoError(t, err)
 				c.Print(env)

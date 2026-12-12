@@ -210,27 +210,30 @@ deployctl deploy staging --yes
 					}
 				}
 
-				if err := c.Spinner(func(sp *nabat.Spinner) error {
+				if err := c.Spinner(func(_ context.Context, sp *nabat.Spinner) error {
 					time.Sleep(800 * time.Millisecond)
-					sp.SetText("Spinning up pods...")
+					sp.SetTitle("Spinning up pods...")
 					time.Sleep(800 * time.Millisecond)
-					sp.SetText("Deploying pods...")
+					sp.SetTitle("Deploying pods...")
 					time.Sleep(800 * time.Millisecond)
-					sp.SetText("Done!")
+					sp.SetTitle("Done!")
 					return nil
 				}, nabat.WithTitle("Connecting to cluster..."), nabat.WithSpinnerType(nabat.SpinnerDots())); err != nil {
 					return err
 				}
 
-				bar, err := c.ProgressBar(args.Replicas, nabat.WithProgressBarWidth(40))
-				if err != nil {
+				if err := c.Progress(args.Replicas, func(ctx context.Context, p *nabat.Progress) error {
+					for i := range args.Replicas {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+						time.Sleep(300 * time.Millisecond)
+						p.Set(i + 1)
+					}
+					return nil
+				}, nabat.WithTitle("Rolling out pods"), nabat.WithProgressWidth(40)); err != nil {
 					return err
 				}
-				for i := range args.Replicas {
-					time.Sleep(300 * time.Millisecond)
-					bar.Set(i + 1)
-				}
-				bar.Done()
 
 				c.Success("deployment complete",
 					"environment", args.Environment,

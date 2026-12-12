@@ -1,0 +1,229 @@
+// Copyright 2026 The Nabat Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build linux
+
+package nabat
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/charmbracelet/x/term"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const (
+	ptyUnlock = 0x40045431 // TIOCSPTLCK
+	ptyNumber = 0x80045430 // TIOCGPTN
+)
+
+func TestProgressPTYInterrupt(t *testing.T) {
+	if mode := os.Getenv("NABAT_PTY_CHILD"); mode != "" {
+		os.Exit(runPTYChild(mode))
+	}
+
+	cases := []struct {
+		name string
+		mode string
+		sig  syscall.Signal
+		key  bool
+	}{
+		{name: "sigint during delay", mode: "delay", sig: syscall.SIGINT},
+		{name: "ctrl-c during live view", mode: "live", key: true},
+		{name: "sigterm during live view", mode: "live", sig: syscall.SIGTERM},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := runPTYParent(t, tc.mode, tc.sig, tc.key)
+			require.NoError(t, err)
+			assert.Equal(t, 1, strings.Count(out, "Canceled"))
+		})
+	}
+}
+
+func runPTYParent(t *testing.T, mode string, sig syscall.Signal, key bool) (string, error) {
+	t.Helper()
+
+	master, slave, pts := openPTY(t)
+	before, err := term.GetState(slave.Fd())
+	require.NoError(t, err)
+
+	ready, err := os.CreateTemp(t.TempDir(), "ready")
+	require.NoError(t, err)
+	readyPath := ready.Name()
+	require.NoError(t, ready.Close())
+	require.NoError(t, os.Remove(readyPath))
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestProgressPTYInterrupt$") //nolint:gosec // re-exec this test binary, not a caller path
+	cmd.Env = append(os.Environ(),
+		"NABAT_PTY_CHILD="+mode,
+		"NABAT_PTY_READY="+readyPath,
+	)
+	cmd.Stdin = slave
+	cmd.Stdout = slave
+	cmd.Stderr = slave
+	require.NoError(t, cmd.Start())
+	require.NoError(t, slave.Close())
+
+	var (
+		mu  sync.Mutex
+		buf bytes.Buffer
+	)
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		writer := &lockedBuffer{mu: &mu, buf: &buf}
+		if _, copyErr := io.Copy(writer, master); copyErr != nil && !errors.Is(copyErr, io.EOF) {
+			if _, writeErr := fmt.Fprintf(writer, "\nread: %v", copyErr); writeErr != nil {
+				return
+			}
+		}
+	}()
+
+	waitReady(t, readyPath)
+	if mode == "live" {
+		waitOutput(t, &mu, &buf)
+	}
+	if key {
+		_, err = master.Write([]byte{0x03})
+		require.NoError(t, err)
+	} else {
+		require.NoError(t, cmd.Process.Signal(sig))
+	}
+
+	waitErr := cmd.Wait()
+	restored, err := os.OpenFile(pts, os.O_RDWR, 0) //nolint:gosec // path comes from TIOCGPTN
+	require.NoError(t, err)
+	after, err := term.GetState(restored.Fd())
+	require.NoError(t, err)
+	require.NoError(t, restored.Close())
+	assert.Equal(t, fmt.Sprint(before), fmt.Sprint(after))
+
+	require.NoError(t, master.Close())
+	<-readDone
+
+	mu.Lock()
+	out := buf.String()
+	mu.Unlock()
+	return out, waitErr
+}
+
+func waitReady(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("child did not become ready")
+}
+
+func waitOutput(t *testing.T, mu *sync.Mutex, buf *bytes.Buffer) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := buf.Len()
+		mu.Unlock()
+		if n > 0 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("live view produced no output")
+}
+
+func openPTY(t *testing.T) (master, slave *os.File, pts string) {
+	t.Helper()
+
+	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if closeErr := master.Close(); closeErr != nil && !errors.Is(closeErr, os.ErrClosed) {
+			t.Errorf("close pty master: %v", closeErr)
+		}
+	})
+
+	unlock := int32(0)
+	ioctl(t, master.Fd(), ptyUnlock, uintptr(unsafe.Pointer(&unlock)))
+	var n uint32
+	ioctl(t, master.Fd(), ptyNumber, uintptr(unsafe.Pointer(&n)))
+
+	pts = fmt.Sprintf("/dev/pts/%d", n)
+	slave, err = os.OpenFile(pts, os.O_RDWR|syscall.O_NOCTTY, 0) //nolint:gosec // path comes from TIOCGPTN
+	require.NoError(t, err)
+
+	ws := struct {
+		row, col, x, y uint16
+	}{row: 24, col: 80}
+	ioctl(t, slave.Fd(), syscall.TIOCSWINSZ, uintptr(unsafe.Pointer(&ws)))
+	require.True(t, term.IsTerminal(slave.Fd()))
+	return master, slave, pts
+}
+
+type lockedBuffer struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (w *lockedBuffer) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func ioctl(t *testing.T, fd, req, arg uintptr) {
+	t.Helper()
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, req, arg)
+	require.Equal(t, syscall.Errno(0), errno)
+}
+
+func runPTYChild(mode string) int {
+	useProcessSignals = true
+	delay := time.Hour
+	if mode == "live" {
+		delay = 0
+	}
+	app := MustNew("progress", WithCommand("run", WithRun(func(c *Context) error {
+		return c.Progress(3, func(ctx context.Context, p *Progress) error {
+			if err := os.WriteFile(os.Getenv("NABAT_PTY_READY"), []byte("1"), 0o600); err != nil { //nolint:gosec // parent passes this path
+				return err
+			}
+			p.Set(1)
+			<-ctx.Done()
+			return ctx.Err()
+		}, WithTitle("Copy"), WithDelay(delay))
+	})))
+	err := app.RunArgs(context.Background(), "run")
+	if errors.Is(err, context.Canceled) {
+		return 0
+	}
+	fmt.Fprintf(os.Stderr, "child: %v\n", err)
+	return 1
+}

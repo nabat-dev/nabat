@@ -25,51 +25,50 @@ import (
 	"nabat.dev/theme"
 )
 
-// defaultSpinnerDelay is how long work must run before the animated spinner
-// appears. Faster completions print a static success/error line instead, so
-// short idempotent paths never open a TUI or leak terminal probe replies.
+// defaultSpinnerDelay is how long work runs before the spinner appears.
+// Faster work prints one static line.
 const defaultSpinnerDelay = 200 * time.Millisecond
 
-// SpinnerType selects spinner frames for [WithSpinnerType], [Context.Spinner],
-// and [Context.Status]. Use the Spinner* helpers ([SpinnerDots], [SpinnerLine],
-// and the rest) instead of importing charm.land/bubbles/v2/spinner.
+// SpinnerType selects frames for [WithSpinnerType]. Use [SpinnerDots],
+// [SpinnerLine], and the other Spinner* helpers. Callers do not import
+// the spinner package.
 type SpinnerType spinner.Spinner
 
-// SpinnerLine returns the rotating-line spinner preset (| / - \).
+// SpinnerLine returns the line preset (| / - \).
 func SpinnerLine() SpinnerType { return SpinnerType(spinner.Line) }
 
-// SpinnerDots returns the Braille-dot spinner preset (default for
-// [Context.Spinner] and [Context.Status]).
+// SpinnerDots returns the dot preset. It is the default for [Context.Spinner]
+// and [Context.Status].
 func SpinnerDots() SpinnerType { return SpinnerType(spinner.Dot) }
 
-// SpinnerMiniDot returns the single-Braille-dot spinner preset.
+// SpinnerMiniDot returns the single-dot preset.
 func SpinnerMiniDot() SpinnerType { return SpinnerType(spinner.MiniDot) }
 
-// SpinnerJump returns the jumping-dot spinner preset.
+// SpinnerJump returns the jumping-dot preset.
 func SpinnerJump() SpinnerType { return SpinnerType(spinner.Jump) }
 
-// SpinnerPoints returns the three-pulsing-points spinner preset.
+// SpinnerPoints returns the three-dot preset.
 func SpinnerPoints() SpinnerType { return SpinnerType(spinner.Points) }
 
-// SpinnerPulse returns the pulsing-block spinner preset.
+// SpinnerPulse returns the pulsing-block preset.
 func SpinnerPulse() SpinnerType { return SpinnerType(spinner.Pulse) }
 
-// SpinnerGlobe returns the rotating-globe-emoji spinner preset.
+// SpinnerGlobe returns the globe preset.
 func SpinnerGlobe() SpinnerType { return SpinnerType(spinner.Globe) }
 
-// SpinnerMoon returns the moon-phase-animation spinner preset.
+// SpinnerMoon returns the moon preset.
 func SpinnerMoon() SpinnerType { return SpinnerType(spinner.Moon) }
 
-// SpinnerMonkey returns the see/hear/speak-no-evil-monkey-emoji spinner preset.
+// SpinnerMonkey returns the monkey preset.
 func SpinnerMonkey() SpinnerType { return SpinnerType(spinner.Monkey) }
 
-// SpinnerMeter returns the filling-meter-animation spinner preset.
+// SpinnerMeter returns the meter preset.
 func SpinnerMeter() SpinnerType { return SpinnerType(spinner.Meter) }
 
-// SpinnerHamburger returns the three-line-hamburger-animation spinner preset.
+// SpinnerHamburger returns the hamburger preset.
 func SpinnerHamburger() SpinnerType { return SpinnerType(spinner.Hamburger) }
 
-// SpinnerEllipsis returns the animated-ellipsis spinner preset (., .., ...).
+// SpinnerEllipsis returns the ellipsis preset (., .., ...).
 func SpinnerEllipsis() SpinnerType { return SpinnerType(spinner.Ellipsis) }
 
 // SpinnerOption configures [Context.Spinner].
@@ -82,43 +81,123 @@ type StatusOption interface {
 	applyStatus(*statusConfig) error
 }
 
-// SpinnerStatusOption configures both [Context.Spinner] and [Context.Status].
-// [WithTitle], [WithSpinnerType], and [WithSpinnerIcons] return it so one
-// option value can be passed to either call.
+// ProgressOption configures [Context.Progress].
+type ProgressOption interface {
+	applyProgress(*progressConfig) error
+}
+
+// LiveOption configures [Context.Spinner], [Context.Status], and
+// [Context.Progress]. [WithTitle], [WithSuccessMessage], and [WithDelay]
+// return it.
+type LiveOption interface {
+	SpinnerOption
+	StatusOption
+	ProgressOption
+}
+
+// SpinnerStatusOption configures [Context.Spinner] and [Context.Status].
+// [WithSpinnerType] and [WithSpinnerIcons] return it. Progress does not accept it.
 type SpinnerStatusOption interface {
 	SpinnerOption
 	StatusOption
 }
 
-// sharedOption is the concrete type behind [SpinnerStatusOption].
+// sharedOption is the value behind [LiveOption] and [SpinnerStatusOption].
 type sharedOption struct {
-	spinnerFn func(*spinnerConfig) error
-	statusFn  func(*statusConfig) error
+	spinnerFn  func(*spinnerConfig) error
+	statusFn   func(*statusConfig) error
+	progressFn func(*progressConfig) error
 }
 
-func (o sharedOption) applySpinner(c *spinnerConfig) error { return o.spinnerFn(c) }
-func (o sharedOption) applyStatus(c *statusConfig) error   { return o.statusFn(c) }
+func (o sharedOption) applySpinner(c *spinnerConfig) error {
+	if o.spinnerFn == nil {
+		return nil
+	}
+	return o.spinnerFn(c)
+}
 
-// statusOnlyOption wraps a status-specific function as a [StatusOption].
+func (o sharedOption) applyStatus(c *statusConfig) error {
+	if o.statusFn == nil {
+		return nil
+	}
+	return o.statusFn(c)
+}
+
+func (o sharedOption) applyProgress(c *progressConfig) error {
+	if o.progressFn == nil {
+		return nil
+	}
+	return o.progressFn(c)
+}
+
+// statusOnlyOption is a [StatusOption] that does not apply to a spinner.
 type statusOnlyOption func(*statusConfig) error
 
 func (f statusOnlyOption) applyStatus(c *statusConfig) error { return f(c) }
 
-// spinnerOnlyOption wraps a spinner-specific function as a [SpinnerOption].
-type spinnerOnlyOption func(*spinnerConfig) error
-
-func (f spinnerOnlyOption) applySpinner(c *spinnerConfig) error { return f(c) }
-
 type spinnerConfig struct {
 	title       string
+	success     string
 	spinnerType SpinnerType
 	icons       Icons
 	delay       time.Duration
 	delaySet    bool
 }
 
-// WithSpinnerType sets the spinner animation preset. This option can be passed
-// to both [Context.Spinner] and [Context.Status].
+// WithDelay sets how long work runs before a live TTY display appears.
+// The default is 200ms. Zero starts immediately. A negative delay is invalid.
+// Work that finishes first prints one line and skips the live view.
+//
+// Example:
+//
+//	c.Spinner(fn, WithDelay(0))
+func WithDelay(d time.Duration) LiveOption {
+	apply := func() error {
+		if d < 0 {
+			return fmt.Errorf("nabat: WithDelay: delay must be >= 0")
+		}
+		return nil
+	}
+	return sharedOption{
+		spinnerFn: func(c *spinnerConfig) error {
+			if err := apply(); err != nil {
+				return err
+			}
+			c.delay = d
+			c.delaySet = true
+			return nil
+		},
+		statusFn: func(c *statusConfig) error {
+			if err := apply(); err != nil {
+				return err
+			}
+			c.delay = d
+			c.delaySet = true
+			return nil
+		},
+		progressFn: func(c *progressConfig) error {
+			if err := apply(); err != nil {
+				return err
+			}
+			c.delay = d
+			c.delaySet = true
+			return nil
+		},
+	}
+}
+
+// WithSuccessMessage sets the line shown after success. Failure and
+// cancellation keep the latest title.
+func WithSuccessMessage(msg string) LiveOption {
+	return sharedOption{
+		spinnerFn:  func(c *spinnerConfig) error { c.success = msg; return nil },
+		statusFn:   func(c *statusConfig) error { c.success = msg; return nil },
+		progressFn: func(c *progressConfig) error { c.success = msg; return nil },
+	}
+}
+
+// WithSpinnerType sets the animation. It works for [Context.Spinner] and
+// [Context.Status].
 //
 // Example:
 //
@@ -131,9 +210,8 @@ func WithSpinnerType(t SpinnerType) SpinnerStatusOption {
 	}
 }
 
-// WithSpinnerIcons overrides default row state icons. Only non-empty fields
-// apply; empty fields keep defaults ("✓", "✗", "!", "•"). Valid for both
-// [Context.Spinner] and [Context.Status].
+// WithSpinnerIcons replaces the row icons. Empty fields keep the defaults
+// ("✓", "✗", "!", "•"). It works for [Context.Spinner] and [Context.Status].
 //
 // Example:
 //
@@ -145,42 +223,31 @@ func WithSpinnerIcons(icons Icons) SpinnerStatusOption {
 	}
 }
 
-// WithSpinnerDelay sets how long work must run before the animated spinner
-// appears (default 200ms). Pass 0 to start immediately. Completing before
-// the delay prints a static success/error line and skips animation.
-//
-// Example:
-//
-//	c.Spinner(fn, WithSpinnerDelay(0))
-func WithSpinnerDelay(d time.Duration) SpinnerOption {
-	return spinnerOnlyOption(func(c *spinnerConfig) error {
-		if d < 0 {
-			return fmt.Errorf("nabat: WithSpinnerDelay: delay must be >= 0")
-		}
-		c.delay = d
-		c.delaySet = true
-		return nil
-	})
-}
-
-// Spinner is the live handle passed to the [Context.Spinner] callback. Call
-// [Spinner.SetText] to update the animated header title.
-//
-// For multi-row live displays use [Context.Status] instead.
+// Spinner is the handle passed into the [Context.Spinner] callback. Change the
+// line with [Spinner.SetTitle]. For several rows, use [Context.Status].
 type Spinner struct {
-	mu    sync.Mutex
-	text  string
-	icons Icons
-	th    theme.ResolvedTheme
-	start time.Time
+	mu     sync.Mutex
+	text   string
+	closed bool
+	icons  Icons
+	th     theme.ResolvedTheme
+	start  time.Time
 }
 
-// SetText replaces the spinner header title. It is safe to call from any
-// goroutine; the last writer wins. A call after the work function returns is a
-// harmless no-op.
-func (s *Spinner) SetText(text string) {
+// SetTitle replaces the header. It is safe to call from other goroutines.
+// The last write wins. A call after the callback returns does nothing.
+func (s *Spinner) SetTitle(text string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
 	s.text = text
+}
+
+func (s *Spinner) close() {
+	s.mu.Lock()
+	s.closed = true
 	s.mu.Unlock()
 }
 
@@ -190,17 +257,14 @@ func (s *Spinner) title() string {
 	return s.text
 }
 
-// completionState determines the header icon after the work function returns.
-// Returns [RowError] when fnErr is non-nil, [RowSuccess] otherwise.
-func (s *Spinner) completionState(fnErr error) RowState {
-	if fnErr != nil {
-		return RowError
+func (s *Spinner) iconFor(kind resultKind) string {
+	state := RowSuccess
+	switch kind {
+	case kindFailure:
+		state = RowError
+	case kindCancel:
+		state = RowWarning
 	}
-	return RowSuccess
-}
-
-func (s *Spinner) completionIcon(fnErr error) string {
-	state := s.completionState(fnErr)
 	glyph := staticIcon(state, s.icons)
 	switch state {
 	case RowSuccess:
@@ -214,22 +278,19 @@ func (s *Spinner) completionIcon(fnErr error) string {
 	}
 }
 
-// Spinner runs fn with an animated single-line spinner on stderr. Animation
-// starts after a short delay (default 200ms; see [WithSpinnerDelay]); if fn
-// finishes sooner, a static success or error line is printed instead.
-//
-// On a TTY, fn runs in a goroutine while the caller drives animation; Spinner
-// returns only after fn returns. Cancel waits for fn, then returns
-// [context.Canceled] when fn returned nil. Non-TTY mode prints the title once
-// and runs fn without animation. Prefer [Context.Status] for multi-row displays.
+// Spinner shows one animated line on stderr while fn runs. fn receives a child
+// of [Context.Context] and starts right away. The animation waits [WithDelay]
+// (default 200ms). Faster work prints one static line. Spinner returns only
+// after fn returns. Without a TTY, the title prints once and fn runs with no
+// animation. For several rows, use [Context.Status].
 //
 // Example:
 //
-//	return c.Spinner(func(sp *Spinner) error {
-//	    sp.SetText("Uploading")
-//	    return upload()
+//	return c.Spinner(func(ctx context.Context, sp *Spinner) error {
+//	    sp.SetTitle("Uploading")
+//	    return upload(ctx)
 //	}, WithTitle("Deploy"))
-func (c *Context) Spinner(fn func(*Spinner) error, opts ...SpinnerOption) error {
+func (c *Context) Spinner(fn func(context.Context, *Spinner) error, opts ...SpinnerOption) error {
 	// Callback-first avoids a go1.27 printf-vet false positive when Context
 	// also has generic methods (title string was treated as a format).
 
@@ -244,9 +305,18 @@ func (c *Context) Spinner(fn func(*Spinner) error, opts ...SpinnerOption) error 
 			errs.AddErr(err)
 		}
 	}
+	if fn == nil {
+		errs.AddErr(fmt.Errorf("%w: spinner callback is nil", ErrInvalidOption))
+	}
 	if errs.HasIssues() {
 		return &errs
 	}
+
+	parent, ctx, cancel, err := c.startOperation()
+	if err != nil {
+		return err
+	}
+	defer cancel()
 
 	delay := defaultSpinnerDelay
 	if cfg.delaySet {
@@ -259,33 +329,63 @@ func (c *Context) Spinner(fn func(*Spinner) error, opts ...SpinnerOption) error 
 		th:    c.app.Theme(),
 		start: time.Now(),
 	}
+	box := newErrBox()
+	go func() {
+		box.deliver(fn(ctx, handle))
+	}()
 
-	// Non-TTY path: print title and run fn with no animation.
+	// Non-TTY path: print the title once, then one distinct final line.
 	if !c.io.IsStderrTTY() {
-		if cfg.title != "" {
-			if _, err := fmt.Fprintln(c.io.ErrOut, cfg.title); err != nil {
-				return err
-			}
-		}
-		return fn(handle)
+		return c.finishPlainSpinner(handle, cfg, parent, ctx, box)
 	}
 
-	return c.runTTYSpinner(handle, cfg, delay, fn)
+	return c.runTTYSpinner(handle, cfg, delay, parent, ctx, cancel, box)
 }
 
-// runTTYSpinner animates a single line on stderr using ANSI rewrite, without
-// Bubble Tea. Work runs in a goroutine; animation starts after delay.
+func (c *Context) finishPlainSpinner(handle *Spinner, cfg *spinnerConfig, parent, op context.Context, box *errBox) error {
+	var titleErr error
+	if cfg.title != "" {
+		_, titleErr = fmt.Fprintln(c.io.ErrOut, cfg.title)
+		if titleErr != nil {
+			fnErr := box.wait()
+			handle.close()
+			result, _ := classifyDisplay(fnErr, titleErr, parent.Err(), op.Err())
+			return result
+		}
+	}
+	fnErr := box.wait()
+	handle.close()
+	parentErr, opErr := parent.Err(), op.Err()
+	result, kind := classifyDisplay(fnErr, nil, parentErr, opErr)
+	if kind == kindSuccess {
+		if cfg.success != "" && cfg.success != cfg.title {
+			if _, wErr := fmt.Fprintln(c.io.ErrOut, cfg.success); wErr != nil {
+				result, _ = classifyDisplay(fnErr, wErr, parentErr, opErr)
+			}
+		}
+		return result
+	}
+	if kind == kindCancel {
+		line := cancelLabel(handle.title())
+		if _, wErr := fmt.Fprintln(c.io.ErrOut, line); wErr != nil {
+			result, _ = classifyDisplay(fnErr, wErr, parentErr, opErr)
+			return result
+		}
+		c.noteDisplayedCancel(result)
+	}
+	return result
+}
+
+// runTTYSpinner rewrites one stderr line. It does not start a live program.
+// Animation begins after the delay.
 func (c *Context) runTTYSpinner(
 	handle *Spinner,
 	cfg *spinnerConfig,
 	delay time.Duration,
-	fn func(*Spinner) error,
+	parent, op context.Context,
+	cancel context.CancelFunc,
+	box *errBox,
 ) error {
-	done := make(chan error, 1)
-	go func() {
-		done <- fn(handle)
-	}()
-
 	w := c.io.RawErrOut()
 	sp := spinner.Spinner(cfg.spinnerType)
 	frames := sp.Frames
@@ -317,9 +417,15 @@ func (c *Context) runTTYSpinner(
 		return err
 	}
 
-	writeDone := func(fnErr error, animated bool) error {
-		icon := handle.completionIcon(fnErr)
+	writeDone := func(kind resultKind, animated bool) error {
+		icon := handle.iconFor(kind)
 		title := sanitizeTTYText(handle.title())
+		if kind == kindSuccess && cfg.success != "" {
+			title = sanitizeTTYText(cfg.success)
+		}
+		if kind == kindCancel {
+			title = cancelLabel(title)
+		}
 		var err error
 		if animated {
 			if title != "" {
@@ -338,26 +444,28 @@ func (c *Context) runTTYSpinner(
 		return err
 	}
 
-	// finish prefers fnErr, then a prior live-frame write error, then the
-	// final-line write error, then context cancellation.
-	finish := func(fnErr error, animated, cancel bool, liveErr error) error {
-		wErr := writeDone(fnErr, animated)
-		if fnErr != nil {
-			return fnErr
+	// finish reads both context errors before the deferred operation cancel.
+	// A live write error cancels the operation so a callback blocked on
+	// ctx.Done unblocks, then the final line is still attempted.
+	finish := func(fnErr error, animated bool, liveErr error) error {
+		handle.close()
+		parentErr, opErr := parent.Err(), op.Err()
+		result, kind := classifyDisplay(fnErr, liveErr, parentErr, opErr)
+		wErr := writeDone(kind, animated)
+		if liveErr == nil && wErr != nil {
+			result, kind = classifyDisplay(fnErr, wErr, parentErr, opErr)
 		}
+		if kind == kindCancel && liveErr == nil && wErr == nil {
+			c.noteDisplayedCancel(result)
+		}
+		return result
+	}
+
+	join := func(animated bool, liveErr error) error {
 		if liveErr != nil {
-			return liveErr
+			cancel()
 		}
-		if wErr != nil {
-			return wErr
-		}
-		if cerr := c.Err(); cerr != nil {
-			return cerr
-		}
-		if cancel {
-			return context.Canceled
-		}
-		return nil
+		return finish(box.wait(), animated, liveErr)
 	}
 
 	var delayC <-chan time.Time
@@ -366,7 +474,7 @@ func (c *Context) runTTYSpinner(
 		// Start animation on the first loop iteration.
 		shown = true
 		if err := writeLive(); err != nil {
-			return finish(<-done, false, false, err)
+			return join(false, err)
 		}
 	} else {
 		delayTimer = time.NewTimer(delay)
@@ -381,16 +489,16 @@ func (c *Context) runTTYSpinner(
 
 	for {
 		select {
-		case err := <-done:
-			return finish(err, shown, false, nil)
-		case <-c.Done():
-			return finish(<-done, shown, true, nil)
+		case err := <-box.ch:
+			return finish(err, shown, nil)
+		case <-op.Done():
+			return join(shown, nil)
 		case <-delayC:
 			delayC = nil
 			if !shown {
 				shown = true
 				if err := writeLive(); err != nil {
-					return finish(<-done, false, false, err)
+					return join(false, err)
 				}
 			}
 		case <-ticker.C:
@@ -399,7 +507,7 @@ func (c *Context) runTTYSpinner(
 			}
 			frameIdx++
 			if err := writeLive(); err != nil {
-				return finish(<-done, shown, false, err)
+				return join(shown, err)
 			}
 		}
 	}
