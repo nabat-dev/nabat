@@ -818,19 +818,6 @@ func TestStatusCompletionRowStatesDoNotBubble(t *testing.T) {
 		"row errors must not bubble up to header completion state")
 }
 
-// TestStatusAllRowSnapshotsIncludesHidden asserts that allRowSnapshots
-// includes hidden rows.
-func TestStatusAllRowSnapshotsIncludesHidden(t *testing.T) {
-	t.Parallel()
-
-	st := &Status{}
-	st.Row("a")
-	st.Row("b").Hide()
-
-	all := st.allRowSnapshots()
-	assert.Len(t, all, 2)
-}
-
 // TestHeaderColumnsAppendsAGE asserts that headerColumns appends an "AGE"
 // column when noElapsed is false.
 func TestHeaderColumnsAppendsAGE(t *testing.T) {

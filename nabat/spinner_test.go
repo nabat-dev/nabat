@@ -173,14 +173,11 @@ func TestSpinnerFastPathNoAnimation(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		io, _, _, stderr := testTTYIO()
-		app := MustNew("test", WithIO(io))
-		app.MustCommand("run", WithRun(func(c *Context) error {
-			return c.Spinner(func(_ context.Context, _ *Spinner) error {
-				time.Sleep(10 * time.Millisecond)
-				return nil
-			}, WithTitle("Quick"), WithDelay(200*time.Millisecond))
-		}))
-		require.NoError(t, Run(t, app, []string{"run"}))
+		c := MustNew("test", WithIO(io)).NewBareContext()
+		require.NoError(t, c.Spinner(func(_ context.Context, _ *Spinner) error {
+			time.Sleep(10 * time.Millisecond)
+			return nil
+		}, WithTitle("Quick"), WithDelay(200*time.Millisecond)))
 
 		out := stderr.String()
 		assert.Contains(t, out, "✓")
@@ -194,14 +191,11 @@ func TestSpinnerSlowPathAnimates(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		io, _, _, stderr := testTTYIO()
-		app := MustNew("test", WithIO(io))
-		app.MustCommand("run", WithRun(func(c *Context) error {
-			return c.Spinner(func(_ context.Context, _ *Spinner) error {
-				time.Sleep(150 * time.Millisecond)
-				return nil
-			}, WithTitle("Slow"), WithDelay(20*time.Millisecond))
-		}))
-		require.NoError(t, Run(t, app, []string{"run"}))
+		c := MustNew("test", WithIO(io)).NewBareContext()
+		require.NoError(t, c.Spinner(func(_ context.Context, _ *Spinner) error {
+			time.Sleep(150 * time.Millisecond)
+			return nil
+		}, WithTitle("Slow"), WithDelay(20*time.Millisecond)))
 
 		out := stderr.String()
 		assert.Contains(t, out, "✓")
@@ -215,15 +209,12 @@ func TestSpinnerSetTitleUpdatesHeader(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		io, _, _, stderr := testTTYIO()
-		app := MustNew("test", WithIO(io))
-		app.MustCommand("run", WithRun(func(c *Context) error {
-			return c.Spinner(func(_ context.Context, sp *Spinner) error {
-				sp.SetTitle("Building")
-				time.Sleep(80 * time.Millisecond)
-				return nil
-			}, WithTitle("Start"), WithDelay(10*time.Millisecond))
-		}))
-		require.NoError(t, Run(t, app, []string{"run"}))
+		c := MustNew("test", WithIO(io)).NewBareContext()
+		require.NoError(t, c.Spinner(func(_ context.Context, sp *Spinner) error {
+			sp.SetTitle("Building")
+			time.Sleep(80 * time.Millisecond)
+			return nil
+		}, WithTitle("Start"), WithDelay(10*time.Millisecond)))
 		assert.Contains(t, stderr.String(), "Building")
 	})
 }
@@ -233,15 +224,10 @@ func TestSpinnerErrorShowsXIcon(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		io, _, _, stderr := testTTYIO()
-		app := MustNew("test", WithIO(io))
-		var got error
-		app.MustCommand("run", WithRun(func(c *Context) error {
-			got = c.Spinner(func(_ context.Context, _ *Spinner) error {
-				return errors.New("boom")
-			}, WithTitle("Fail"), WithDelay(200*time.Millisecond))
-			return nil
-		}))
-		require.NoError(t, Run(t, app, []string{"run"}))
+		c := MustNew("test", WithIO(io)).NewBareContext()
+		got := c.Spinner(func(_ context.Context, _ *Spinner) error {
+			return errors.New("boom")
+		}, WithTitle("Fail"), WithDelay(200*time.Millisecond))
 		require.Error(t, got)
 		assert.Contains(t, stderr.String(), "✗")
 		assert.Contains(t, stderr.String(), "Fail")
@@ -253,14 +239,11 @@ func TestSpinnerDelayOptionZeroStartsImmediately(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		io, _, _, stderr := testTTYIO()
-		app := MustNew("test", WithIO(io))
-		app.MustCommand("run", WithRun(func(c *Context) error {
-			return c.Spinner(func(_ context.Context, _ *Spinner) error {
-				time.Sleep(50 * time.Millisecond)
-				return nil
-			}, WithTitle("Now"), WithDelay(0))
-		}))
-		require.NoError(t, Run(t, app, []string{"run"}))
+		c := MustNew("test", WithIO(io)).NewBareContext()
+		require.NoError(t, c.Spinner(func(_ context.Context, _ *Spinner) error {
+			time.Sleep(50 * time.Millisecond)
+			return nil
+		}, WithTitle("Now"), WithDelay(0)))
 		assert.Contains(t, stderr.String(), "\r",
 			"WithDelay(0) must start animation immediately")
 	})
@@ -289,13 +272,13 @@ func (w failWriter) Write([]byte) (int, error) { return 0, w.err }
 
 // failOnceWriter fails the first Write, then succeeds.
 type failOnceWriter struct {
-	err  error
-	once bool
+	err   error
+	calls int
 }
 
 func (w *failOnceWriter) Write(p []byte) (int, error) {
-	if !w.once {
-		w.once = true
+	w.calls++
+	if w.calls == 1 {
 		return 0, w.err
 	}
 	return len(p), nil
@@ -308,37 +291,32 @@ func TestSpinnerPropagatesLiveWriteError(t *testing.T) {
 		writeErr := errors.New("stderr write failed")
 		ios := NewIO(&bytes.Buffer{}, &bytes.Buffer{}, failWriter{err: writeErr})
 		ios.SetStderrTTY(true)
-
-		app := MustNew("test", WithIO(ios))
-		var got error
-		app.MustCommand("run", WithRun(func(c *Context) error {
-			got = c.Spinner(func(_ context.Context, _ *Spinner) error { return nil },
-				WithTitle("Write"), WithDelay(0))
-			return nil
-		}))
-		require.NoError(t, Run(t, app, []string{"run"}))
+		c := MustNew("test", WithIO(ios)).NewBareContext()
+		got := c.Spinner(func(ctx context.Context, _ *Spinner) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}, WithTitle("Write"), WithDelay(0))
 		assert.ErrorIs(t, got, writeErr)
+		assert.NoError(t, c.Context().Err())
 	})
 }
 
-func TestSpinnerLiveWriteErrorPreservedWhenFinalWriteSucceeds(t *testing.T) {
+func TestSpinnerLiveWriteErrorSkipsFinalLine(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
 		writeErr := errors.New("live frame failed")
-		ios := NewIO(&bytes.Buffer{}, &bytes.Buffer{}, &failOnceWriter{err: writeErr})
+		w := &failOnceWriter{err: writeErr}
+		ios := NewIO(&bytes.Buffer{}, &bytes.Buffer{}, w)
 		ios.SetStderrTTY(true)
-
-		app := MustNew("test", WithIO(ios))
-		var got error
-		app.MustCommand("run", WithRun(func(c *Context) error {
-			got = c.Spinner(func(_ context.Context, _ *Spinner) error { return nil },
-				WithTitle("Write"), WithDelay(0))
-			return nil
-		}))
-		require.NoError(t, Run(t, app, []string{"run"}))
-		assert.ErrorIs(t, got, writeErr,
-			"live write error must surface even when the final line succeeds")
+		c := MustNew("test", WithIO(ios)).NewBareContext()
+		got := c.Spinner(func(ctx context.Context, _ *Spinner) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}, WithTitle("Write"), WithDelay(0))
+		assert.ErrorIs(t, got, writeErr)
+		assert.Equal(t, 1, w.calls, "a failed live write must not be followed by another line")
+		assert.NoError(t, c.Context().Err())
 	})
 }
 
@@ -350,15 +328,9 @@ func TestSpinnerFnErrorPreferredOverWriteError(t *testing.T) {
 		fnErr := errors.New("work failed")
 		ios := NewIO(&bytes.Buffer{}, &bytes.Buffer{}, failWriter{err: writeErr})
 		ios.SetStderrTTY(true)
-
-		app := MustNew("test", WithIO(ios))
-		var got error
-		app.MustCommand("run", WithRun(func(c *Context) error {
-			got = c.Spinner(func(_ context.Context, _ *Spinner) error { return fnErr },
-				WithTitle("Write"), WithDelay(0))
-			return nil
-		}))
-		require.NoError(t, Run(t, app, []string{"run"}))
+		c := MustNew("test", WithIO(ios)).NewBareContext()
+		got := c.Spinner(func(_ context.Context, _ *Spinner) error { return fnErr },
+			WithTitle("Write"), WithDelay(0))
 		assert.ErrorIs(t, got, fnErr)
 		assert.NotErrorIs(t, got, writeErr)
 	})
@@ -375,18 +347,13 @@ func TestSpinnerContextCancellation(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		io, _, _, _ := testTTYIO()
-		app := MustNew("test", WithIO(io))
-		var got error
-		app.MustCommand("run", WithRun(func(c *Context) error {
-			cancel := replaceContext(c)
-			got = c.Spinner(func(ctx context.Context, _ *Spinner) error {
-				cancel()
-				<-ctx.Done()
-				return nil
-			}, WithTitle("Cancel"), WithDelay(0))
+		c := MustNew("test", WithIO(io)).NewBareContext()
+		cancel := replaceContext(c)
+		got := c.Spinner(func(ctx context.Context, _ *Spinner) error {
+			cancel()
+			<-ctx.Done()
 			return nil
-		}))
-		require.NoError(t, Run(t, app, []string{"run"}))
+		}, WithTitle("Cancel"), WithDelay(0))
 		assert.ErrorIs(t, got, context.Canceled)
 	})
 }

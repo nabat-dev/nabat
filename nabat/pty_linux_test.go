@@ -60,6 +60,7 @@ func TestProgressPTYInterrupt(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := runPTYParent(t, tc.mode, tc.sig, tc.key)
 			require.NoError(t, err)
+			assert.Contains(t, out, "started")
 			assert.Equal(t, 1, strings.Count(out, "Canceled"))
 		})
 	}
@@ -106,7 +107,9 @@ func runPTYParent(t *testing.T, mode string, sig syscall.Signal, key bool) (stri
 
 	waitReady(t, readyPath)
 	if mode == "live" {
-		waitOutput(t, &mu, &buf)
+		waitOutput(t, &mu, &buf, "Copy")
+		resizePTY(t, pts, 40, 100)
+		require.NoError(t, cmd.Process.Signal(syscall.SIGWINCH))
 	}
 	if key {
 		_, err = master.Write([]byte{0x03})
@@ -115,7 +118,17 @@ func runPTYParent(t *testing.T, mode string, sig syscall.Signal, key bool) (stri
 		require.NoError(t, cmd.Process.Signal(sig))
 	}
 
-	waitErr := cmd.Wait()
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- cmd.Wait() }()
+	var waitErr error
+	select {
+	case waitErr = <-waitDone:
+	case <-time.After(20 * time.Second):
+		if killErr := cmd.Process.Kill(); killErr != nil {
+			t.Errorf("kill hung pty child: %v", killErr)
+		}
+		t.Fatal("pty child hung")
+	}
 	restored, err := os.OpenFile(pts, os.O_RDWR, 0) //nolint:gosec // path comes from TIOCGPTN
 	require.NoError(t, err)
 	after, err := term.GetState(restored.Fd())
@@ -144,19 +157,30 @@ func waitReady(t *testing.T, path string) {
 	t.Fatal("child did not become ready")
 }
 
-func waitOutput(t *testing.T, mu *sync.Mutex, buf *bytes.Buffer) {
+func waitOutput(t *testing.T, mu *sync.Mutex, buf *bytes.Buffer, needle string) {
 	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		mu.Lock()
-		n := buf.Len()
+		ok := strings.Contains(buf.String(), needle)
 		mu.Unlock()
-		if n > 0 {
+		if ok {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatal("live view produced no output")
+	t.Fatalf("live view did not show %q", needle)
+}
+
+func resizePTY(t *testing.T, pts string, row, col uint16) {
+	t.Helper()
+	f, err := os.OpenFile(pts, os.O_RDWR, 0) //nolint:gosec // path comes from TIOCGPTN
+	require.NoError(t, err)
+	defer func() { require.NoError(t, f.Close()) }()
+	ws := struct {
+		row, col, x, y uint16
+	}{row: row, col: col}
+	ioctl(t, f.Fd(), syscall.TIOCSWINSZ, uintptr(unsafe.Pointer(&ws)))
 }
 
 func openPTY(t *testing.T) (master, slave *os.File, pts string) {
@@ -205,12 +229,14 @@ func ioctl(t *testing.T, fd, req, arg uintptr) {
 }
 
 func runPTYChild(mode string) int {
-	useProcessSignals = true
 	delay := time.Hour
 	if mode == "live" {
 		delay = 0
 	}
 	app := MustNew("progress", WithCommand("run", WithRun(func(c *Context) error {
+		if _, err := fmt.Fprintln(c.io.ErrOut, "started"); err != nil {
+			return err
+		}
 		return c.Progress(3, func(ctx context.Context, p *Progress) error {
 			if err := os.WriteFile(os.Getenv("NABAT_PTY_READY"), []byte("1"), 0o600); err != nil { //nolint:gosec // parent passes this path
 				return err

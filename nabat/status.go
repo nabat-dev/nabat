@@ -122,10 +122,10 @@ func (s *Status) SetTitle(title string) {
 	s.headerTitle = title
 }
 
-// SetCompletion sets the header's final icon state explicitly. The value is
-// used instead of deriving the state from the fn error when the work function
-// returns. Call this inside fn before returning to control the result icon.
-// It is safe to call from any goroutine; last writer wins.
+// SetCompletion sets the header icon used after a successful callback.
+// Failure and cancellation keep their own icons. A success message is shown
+// only when the chosen state is [RowSuccess]. It is safe to call from any
+// goroutine; last writer wins. A call after the callback returns does nothing.
 func (s *Status) SetCompletion(state RowState) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -137,8 +137,13 @@ func (s *Status) SetCompletion(state RowState) {
 
 func (s *Status) close() {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.closed = true
-	s.mu.Unlock()
+	for _, r := range s.rows {
+		r.mu.Lock()
+		r.closed = true
+		r.mu.Unlock()
+	}
 }
 
 func (s *Status) getTitle() string {
@@ -166,6 +171,10 @@ func (s *Status) Row(key string) *StatusRow {
 	r := &StatusRow{
 		key:     key,
 		created: time.Now(),
+		closed:  s.closed,
+	}
+	if s.closed {
+		return r
 	}
 	s.rows = append(s.rows, r)
 	s.rowIdx[key] = r
@@ -234,19 +243,6 @@ func (s *Status) rowSnapshots() []rowSnapshot {
 	return snaps
 }
 
-// allRowSnapshots returns snapshots of all rows including hidden ones.
-// Used for completion state so hidden error rows still count.
-func (s *Status) allRowSnapshots() []rowSnapshot {
-	s.mu.Lock()
-	rows := append([]*StatusRow(nil), s.rows...)
-	s.mu.Unlock()
-	snaps := make([]rowSnapshot, 0, len(rows))
-	for _, r := range rows {
-		snaps = append(snaps, r.snapshot())
-	}
-	return snaps
-}
-
 // headerState chooses the header icon. Failure and cancellation win over
 // [Status.SetCompletion]. On success, an explicit completion is used, then
 // [RowSuccess]. Row states do not bubble up to the header.
@@ -264,6 +260,31 @@ func (s *Status) headerState(kind resultKind) RowState {
 		return *comp
 	}
 	return RowSuccess
+}
+
+// headerDecision is the one final header: icon state and the text beside it.
+// A success message is used only for [RowSuccess]. Failure without a title
+// uses a short fallback so the line is not an icon alone.
+func (s *Status) headerDecision(kind resultKind, success string) (RowState, string) {
+	title := s.getTitle()
+	switch kind {
+	case kindFailure:
+		if title == "" {
+			return RowError, "Failed"
+		}
+		return RowError, title
+	case kindCancel:
+		if title == "" {
+			return RowWarning, "Canceled"
+		}
+		return RowWarning, cancelLabel(title)
+	}
+	state := s.headerState(kindSuccess)
+	msg := title
+	if state == RowSuccess && success != "" {
+		msg = success
+	}
+	return state, msg
 }
 
 // headerColumns builds the column header row for rendering.
@@ -344,13 +365,10 @@ func (s *Status) renderPlainTable(cfg *statusConfig) string {
 }
 
 // Status runs fn with a live multi-row status display on stderr.
-// On a TTY, fn runs while the UI animates; Status returns only after fn
-// returns. On cancel or ctrl+c it stops the UI, waits for fn, then returns
-// [context.Canceled] unless fn returned a non-nil error. Bad options yield
-// [*ConfigErrors].
-//
-// Use [WithTitle], [WithColumns], and [Status.Row] to shape the display.
-// Non-TTY output is a plain title plus a final table.
+// On a TTY, fn runs while the UI animates, and Status returns after fn
+// returns. Non-TTY output writes the title once, then a final table.
+// The header follows the callback outcome. Row states stay on their rows.
+// Bad options yield [*ConfigErrors].
 //
 // Example:
 //
@@ -382,36 +400,50 @@ func (c *Context) Status(fn func(context.Context, *Status) error, opts ...Status
 		return err
 	}
 	defer cancel()
+	c.clearDisplayedCancel()
 
 	handle := &Status{
 		headerTitle: cfg.title,
 		icons:       cfg.icons,
 		start:       time.Now(),
 	}
-	box := newErrBox()
-	go func() {
-		box.deliver(fn(ctx, handle))
-	}()
-
 	delay := defaultSpinnerDelay
 	if cfg.delaySet {
 		delay = cfg.delay
 	}
 
-	// Non-TTY path: print title once, run fn, then the plain table.
 	if !c.io.IsStderrTTY() {
-		return c.finishPlainStatus(handle, cfg, parent, ctx, box)
+		if cfg.title != "" {
+			if _, titleErr := fmt.Fprintln(c.io.ErrOut, cfg.title); titleErr != nil {
+				return titleErr
+			}
+		}
+		fnErr := fn(ctx, handle)
+		handle.close()
+		return c.finishPlainStatus(handle, cfg, parent, ctx, fnErr)
 	}
 
-	fnErr, ready := waitLive(ctx, box, delay)
+	result := newOperationResult()
+	go func() {
+		fnErr := fn(ctx, handle)
+		handle.close()
+		result.complete(fnErr)
+	}()
+
+	fnErr, ready := waitLive(ctx, result, delay)
 	if ready {
-		return c.finishStatus(handle, cfg, parent, ctx, fnErr)
+		return c.finishFastStatus(handle, cfg, parent, ctx, cancel, result, fnErr)
 	}
 
+	model := c.newStatusProgram(handle, cfg, parent, ctx, cancel, result)
+	final, sink, runErr := c.runTea(cancel, model)
+	return c.settleTea(parent, ctx, cancel, result, final, sink, runErr)
+}
+
+func (c *Context) newStatusProgram(handle *Status, cfg *statusConfig, parent, op context.Context, cancel context.CancelFunc, result *operationResult) statusModel {
 	rt := c.app.Theme()
 	info := rt.Style(theme.StatusInfo)
-	activeStyle := rt.Style(theme.StatusActive)
-	model := newStatusModel(
+	return newStatusModel(
 		c,
 		spinner.New(
 			spinner.WithSpinner(spinner.Spinner(cfg.spinnerType)),
@@ -420,34 +452,18 @@ func (c *Context) Status(fn func(context.Context, *Status) error, opts ...Status
 		handle,
 		cfg,
 		info,
-		activeStyle,
+		rt.Style(theme.StatusActive),
 		rt,
 		parent,
-		ctx,
+		op,
 		cancel,
-		box,
+		result,
 	)
-	final, sink, runErr := c.runTea(cancel, model)
-	return c.settleTea(parent, ctx, cancel, box, final, sink, runErr)
 }
 
-func (c *Context) finishPlainStatus(handle *Status, cfg *statusConfig, parent, op context.Context, box *errBox) error {
-	if cfg.title != "" {
-		if _, err := fmt.Fprintln(c.io.ErrOut, cfg.title); err != nil {
-			fnErr := box.wait()
-			handle.close()
-			result, _ := classifyDisplay(fnErr, err, parent.Err(), op.Err())
-			return result
-		}
-	}
-	fnErr := box.wait()
-	return c.finishStatus(handle, cfg, parent, op, fnErr)
-}
-
-func (c *Context) finishStatus(handle *Status, cfg *statusConfig, parent, op context.Context, fnErr error) error {
-	handle.close()
+func (c *Context) finishPlainStatus(handle *Status, cfg *statusConfig, parent, op context.Context, fnErr error) error {
 	parentErr, opErr := parent.Err(), op.Err()
-	result, kind := classifyDisplay(fnErr, nil, parentErr, opErr)
+	classified, kind := classifyDisplay(fnErr, nil, parentErr, opErr)
 	var b strings.Builder
 	if table := handle.renderPlainTable(cfg); table != "" {
 		b.WriteString(table)
@@ -459,15 +475,35 @@ func (c *Context) finishStatus(handle *Status, cfg *statusConfig, parent, op con
 	if kind == kindCancel {
 		b.WriteString("Canceled\n")
 	}
+	wrote := false
 	if b.Len() > 0 {
 		if _, wErr := fmt.Fprint(c.io.ErrOut, b.String()); wErr != nil {
 			return classifyFirst(fnErr, wErr, parentErr, opErr)
 		}
+		wrote = true
+	}
+	if kind == kindCancel && wrote {
+		c.noteDisplayedCancel(classified)
+	}
+	return classified
+}
+
+func (c *Context) finishFastStatus(handle *Status, cfg *statusConfig, parent, op context.Context, cancel context.CancelFunc, result *operationResult, fnErr error) error {
+	parentErr, opErr := parent.Err(), op.Err()
+	classified, kind := classifyDisplay(fnErr, nil, parentErr, opErr)
+	model := c.newStatusProgram(handle, cfg, parent, op, cancel, result)
+	model.out = teaOutcome{result: classified, kind: kind, fnErr: fnErr, parentErr: parentErr, opErr: opErr, finished: true}
+	view := model.View().Content
+	if strings.TrimSpace(view) == "" {
+		return classified
+	}
+	if _, wErr := fmt.Fprint(c.io.RawErrOut(), view); wErr != nil {
+		return classifyFirst(fnErr, wErr, parentErr, opErr)
 	}
 	if kind == kindCancel {
-		c.noteDisplayedCancel(result)
+		c.noteDisplayedCancel(classified)
 	}
-	return result
+	return classified
 }
 
 func classifyFirst(fnErr, writeErr, parentErr, opErr error) error {

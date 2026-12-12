@@ -26,7 +26,7 @@ import (
 // listenTerm listens for SIGTERM only while the terminal is raw. stop removes
 // it. SIGINT stays with App.Run, or with the Ctrl+C key in raw mode.
 func listenTerm(onTerm func()) func() {
-	if onTerm == nil || !useProcessSignals {
+	if onTerm == nil {
 		return func() {}
 	}
 	ch := make(chan os.Signal, 1)

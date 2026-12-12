@@ -317,6 +317,7 @@ func (c *Context) Spinner(fn func(context.Context, *Spinner) error, opts ...Spin
 		return err
 	}
 	defer cancel()
+	c.clearDisplayedCancel()
 
 	delay := defaultSpinnerDelay
 	if cfg.delaySet {
@@ -329,32 +330,28 @@ func (c *Context) Spinner(fn func(context.Context, *Spinner) error, opts ...Spin
 		th:    c.app.Theme(),
 		start: time.Now(),
 	}
-	box := newErrBox()
-	go func() {
-		box.deliver(fn(ctx, handle))
-	}()
 
-	// Non-TTY path: print the title once, then one distinct final line.
 	if !c.io.IsStderrTTY() {
-		return c.finishPlainSpinner(handle, cfg, parent, ctx, box)
+		if cfg.title != "" {
+			if _, titleErr := fmt.Fprintln(c.io.ErrOut, cfg.title); titleErr != nil {
+				return titleErr
+			}
+		}
+		fnErr := fn(ctx, handle)
+		handle.close()
+		return c.finishPlainSpinner(handle, cfg, parent, ctx, fnErr)
 	}
 
-	return c.runTTYSpinner(handle, cfg, delay, parent, ctx, cancel, box)
+	result := newOperationResult()
+	go func() {
+		fnErr := fn(ctx, handle)
+		handle.close()
+		result.complete(fnErr)
+	}()
+	return c.runTTYSpinner(handle, cfg, delay, parent, ctx, cancel, result)
 }
 
-func (c *Context) finishPlainSpinner(handle *Spinner, cfg *spinnerConfig, parent, op context.Context, box *errBox) error {
-	var titleErr error
-	if cfg.title != "" {
-		_, titleErr = fmt.Fprintln(c.io.ErrOut, cfg.title)
-		if titleErr != nil {
-			fnErr := box.wait()
-			handle.close()
-			result, _ := classifyDisplay(fnErr, titleErr, parent.Err(), op.Err())
-			return result
-		}
-	}
-	fnErr := box.wait()
-	handle.close()
+func (c *Context) finishPlainSpinner(handle *Spinner, cfg *spinnerConfig, parent, op context.Context, fnErr error) error {
 	parentErr, opErr := parent.Err(), op.Err()
 	result, kind := classifyDisplay(fnErr, nil, parentErr, opErr)
 	if kind == kindSuccess {
@@ -384,9 +381,9 @@ func (c *Context) runTTYSpinner(
 	delay time.Duration,
 	parent, op context.Context,
 	cancel context.CancelFunc,
-	box *errBox,
+	result *operationResult,
 ) error {
-	w := c.io.RawErrOut()
+	sink := &liveSink{w: c.io.RawErrOut(), cancel: cancel}
 	sp := spinner.Spinner(cfg.spinnerType)
 	frames := sp.Frames
 	if len(frames) == 0 {
@@ -410,9 +407,12 @@ func (c *Context) runTTYSpinner(
 		title := sanitizeTTYText(handle.title())
 		var err error
 		if title != "" {
-			_, err = fmt.Fprintf(w, "\r\033[K%s %s", prefix, titleStyle.Render(title))
+			_, err = fmt.Fprintf(sink, "\r\033[K%s %s", prefix, titleStyle.Render(title))
 		} else {
-			_, err = fmt.Fprintf(w, "\r\033[K%s", prefix)
+			_, err = fmt.Fprintf(sink, "\r\033[K%s", prefix)
+		}
+		if err == nil {
+			err = sink.Err()
 		}
 		return err
 	}
@@ -427,45 +427,48 @@ func (c *Context) runTTYSpinner(
 			title = cancelLabel(title)
 		}
 		var err error
-		if animated {
-			if title != "" {
-				_, err = fmt.Fprintf(w, "\r\033[K%s %s\n", icon, titleStyle.Render(title))
-			} else {
-				_, err = fmt.Fprintf(w, "\r\033[K%s\n", icon)
-			}
-			return err
+		switch {
+		case animated && title != "":
+			_, err = fmt.Fprintf(sink, "\r\033[K%s %s\n", icon, titleStyle.Render(title))
+		case animated:
+			_, err = fmt.Fprintf(sink, "\r\033[K%s\n", icon)
+		case title != "":
+			// Fast path: static acknowledgment line, never animated.
+			_, err = fmt.Fprintf(sink, "%s %s\n", icon, titleStyle.Render(title))
+		default:
+			_, err = fmt.Fprintf(sink, "%s\n", icon)
 		}
-		// Fast path: static acknowledgment line, never animated.
-		if title != "" {
-			_, err = fmt.Fprintf(w, "%s %s\n", icon, titleStyle.Render(title))
-		} else {
-			_, err = fmt.Fprintf(w, "%s\n", icon)
+		if err == nil {
+			err = sink.Err()
 		}
 		return err
 	}
 
 	// finish reads both context errors before the deferred operation cancel.
-	// A live write error cancels the operation so a callback blocked on
-	// ctx.Done unblocks, then the final line is still attempted.
+	// A failed live write cancels the operation and skips any later line.
 	finish := func(fnErr error, animated bool, liveErr error) error {
-		handle.close()
 		parentErr, opErr := parent.Err(), op.Err()
-		result, kind := classifyDisplay(fnErr, liveErr, parentErr, opErr)
+		if liveErr != nil {
+			classified, _ := classifyDisplay(fnErr, liveErr, parentErr, opErr)
+			return classified
+		}
+		classified, kind := classifyDisplay(fnErr, nil, parentErr, opErr)
 		wErr := writeDone(kind, animated)
-		if liveErr == nil && wErr != nil {
-			result, kind = classifyDisplay(fnErr, wErr, parentErr, opErr)
+		if wErr != nil {
+			classified, _ = classifyDisplay(fnErr, wErr, parentErr, opErr)
+			return classified
 		}
-		if kind == kindCancel && liveErr == nil && wErr == nil {
-			c.noteDisplayedCancel(result)
+		if kind == kindCancel {
+			c.noteDisplayedCancel(classified)
 		}
-		return result
+		return classified
 	}
 
 	join := func(animated bool, liveErr error) error {
 		if liveErr != nil {
 			cancel()
 		}
-		return finish(box.wait(), animated, liveErr)
+		return finish(result.wait(), animated, liveErr)
 	}
 
 	var delayC <-chan time.Time
@@ -489,12 +492,15 @@ func (c *Context) runTTYSpinner(
 
 	for {
 		select {
-		case err := <-box.ch:
-			return finish(err, shown, nil)
+		case <-result.done:
+			return finish(result.err, shown, nil)
 		case <-op.Done():
 			return join(shown, nil)
 		case <-delayC:
 			delayC = nil
+			if err, ok := result.tryReady(); ok {
+				return finish(err, shown, nil)
+			}
 			if !shown {
 				shown = true
 				if err := writeLive(); err != nil {

@@ -81,6 +81,8 @@ func TestInspectCancelSuppressesOnlySingleCause(t *testing.T) {
 		{name: "one wrap of the shown cancel", err: fmt.Errorf("upload: %w", shown), only: true, same: true},
 		{name: "mixed failure stays visible", err: fmt.Errorf("release failed: %w", errors.Join(shown, saveErr)), only: false, same: false},
 		{name: "join of cancels is not one wrap", err: errors.Join(shown, shown), only: true, same: false},
+		{name: "wrapped join of cancels", err: fmt.Errorf("release: %w", errors.Join(shown, shown)), only: true, same: false},
+		{name: "wrapped join with a real failure", err: fmt.Errorf("release: %w", errors.Join(shown, errors.New("save"))), only: false, same: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

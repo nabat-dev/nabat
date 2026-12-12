@@ -48,11 +48,11 @@ type progressModel struct {
 	parent   context.Context
 	op       context.Context
 	cancel   context.CancelFunc
-	box      *errBox
+	result   *operationResult
 	out      teaOutcome
 }
 
-func newProgressModel(c *Context, handle *Progress, cfg *progressConfig, parent, op context.Context, cancel context.CancelFunc, box *errBox) progressModel {
+func newProgressModel(c *Context, handle *Progress, cfg *progressConfig, parent, op context.Context, cancel context.CancelFunc, result *operationResult) progressModel {
 	width := DefaultWidth
 	maxWidth := 0
 	if cfg.widthSet {
@@ -69,7 +69,7 @@ func newProgressModel(c *Context, handle *Progress, cfg *progressConfig, parent,
 		parent:   parent,
 		op:       op,
 		cancel:   cancel,
-		box:      box,
+		result:   result,
 	}
 }
 
@@ -80,8 +80,7 @@ func (m progressModel) Init() tea.Cmd {
 }
 
 func (m progressModel) wait() tea.Msg {
-	fnErr := m.box.wait()
-	m.handle.close()
+	fnErr := m.result.wait()
 	parentErr := m.parent.Err()
 	opErr := m.op.Err()
 	result, kind := classifyDisplay(fnErr, nil, parentErr, opErr)
@@ -205,10 +204,11 @@ func (m progressModel) renderFinal() string {
 func (m progressModel) line(state RowState, title, indicator string, width int) string {
 	icon := m.th.Style(iconToken(state)).Render(staticIcon(state, Icons{}))
 	bodyWidth := max(width-ansi.StringWidth(icon)-1, 1)
-	body := title
+	shown := ""
 	if indicator != "" {
-		body = fitHeader(title, m.th.Style(theme.TextMuted).Render(indicator), bodyWidth)
+		shown = m.th.Style(theme.TextMuted).Render(indicator)
 	}
+	body := fitHeader(title, shown, bodyWidth)
 	if body == "" {
 		return icon + "\n"
 	}

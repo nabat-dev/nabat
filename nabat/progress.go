@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"time"
 	"unicode"
@@ -34,7 +35,7 @@ import (
 //   - [ProgressFillHalfBlock]: left half block (▌)
 //   - [ProgressFillFullBlock]: full block (█)
 //   - [ProgressEmptyLight]: light shade (░)
-var (
+const (
 	ProgressFillHalfBlock = progress.DefaultFullCharHalfBlock
 	ProgressFillFullBlock = progress.DefaultFullCharFullBlock
 	ProgressEmptyLight    = progress.DefaultEmptyCharBlock
@@ -300,76 +301,78 @@ func (c *Context) Progress(total int, fn func(context.Context, *Progress) error,
 		return err
 	}
 	defer cancel()
+	c.clearDisplayedCancel()
 
 	handle := &Progress{
-		total:  total,
-		title:  cfg.title,
-		frames: make(chan struct{}, 1),
+		total: total,
+		title: cfg.title,
 	}
-	box := newErrBox()
-	go func() {
-		box.deliver(fn(ctx, handle))
-	}()
-
 	delay := defaultSpinnerDelay
 	if cfg.delaySet {
 		delay = cfg.delay
 	}
 
 	if !c.io.IsStderrTTY() {
-		return c.finishPlainProgress(handle, cfg, parent, ctx, box)
+		if cfg.title != "" {
+			if _, titleErr := fmt.Fprintln(c.io.ErrOut, cfg.title); titleErr != nil {
+				return titleErr
+			}
+		}
+		fnErr := fn(ctx, handle)
+		handle.close()
+		return c.writeProgressResult(handle, cfg, parent, ctx, cancel, nil, fnErr, false)
 	}
 
-	fnErr, ready := waitLive(ctx, box, delay)
+	handle.frames = make(chan struct{}, 1)
+	result := newOperationResult()
+	go func() {
+		fnErr := fn(ctx, handle)
+		handle.close()
+		result.complete(fnErr)
+	}()
+
+	fnErr, ready := waitLive(ctx, result, delay)
 	if ready {
-		return c.writeProgressResult(handle, cfg, parent, ctx, cancel, box, fnErr, true)
+		return c.writeProgressResult(handle, cfg, parent, ctx, cancel, result, fnErr, true)
 	}
-	model := newProgressModel(c, handle, cfg, parent, ctx, cancel, box)
+	model := newProgressModel(c, handle, cfg, parent, ctx, cancel, result)
 	final, sink, runErr := c.runTea(cancel, model)
-	return c.settleTea(parent, ctx, cancel, box, final, sink, runErr)
+	return c.settleTea(parent, ctx, cancel, result, final, sink, runErr)
 }
 
-func waitLive(ctx context.Context, box *errBox, delay time.Duration) (error, bool) {
+func waitLive(ctx context.Context, result *operationResult, delay time.Duration) (error, bool) {
 	if delay <= 0 {
-		return box.tryReady()
+		return result.tryReady()
 	}
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
-	case err := <-box.ch:
-		return err, true
+	case <-result.done:
+		return result.err, true
 	case <-ctx.Done():
-		return box.wait(), true
+		return result.wait(), true
 	case <-timer.C:
-		return box.tryReady()
-	}
-}
-
-func (c *Context) finishPlainProgress(handle *Progress, cfg *progressConfig, parent, op context.Context, box *errBox) error {
-	if cfg.title != "" {
-		if _, err := fmt.Fprintln(c.io.ErrOut, cfg.title); err != nil {
-			fnErr := box.wait()
-			handle.close()
-			result, _ := classifyDisplay(fnErr, err, parent.Err(), op.Err())
-			return result
+		if err, ok := result.tryReady(); ok {
+			return err, true
 		}
+		return nil, false
 	}
-	fnErr := box.wait()
-	return c.writeProgressResult(handle, cfg, parent, op, nil, nil, fnErr, false)
 }
 
-func (c *Context) writeProgressResult(handle *Progress, cfg *progressConfig, parent, op context.Context, cancel context.CancelFunc, box *errBox, fnErr error, tty bool) error {
-	handle.close()
+func (c *Context) writeProgressResult(handle *Progress, cfg *progressConfig, parent, op context.Context, cancel context.CancelFunc, result *operationResult, fnErr error, tty bool) error {
 	parentErr, opErr := parent.Err(), op.Err()
-	result, kind := classifyDisplay(fnErr, nil, parentErr, opErr)
+	classified, kind := classifyDisplay(fnErr, nil, parentErr, opErr)
 	var wErr error
 	var wrote bool
 	if tty {
-		model := newProgressModel(c, handle, cfg, parent, op, cancel, box)
+		model := newProgressModel(c, handle, cfg, parent, op, cancel, result)
 		model.out.kind = kind
 		model.out.finished = true
-		_, wErr = fmt.Fprint(c.io.RawErrOut(), model.renderFinal())
-		wrote = wErr == nil
+		view := model.renderFinal()
+		if strings.TrimSpace(view) != "" {
+			_, wErr = fmt.Fprint(c.io.RawErrOut(), view)
+			wrote = wErr == nil
+		}
 	} else {
 		line := plainProgressLine(handle, cfg, kind)
 		if line != "" {
@@ -378,13 +381,13 @@ func (c *Context) writeProgressResult(handle *Progress, cfg *progressConfig, par
 		}
 	}
 	if wErr != nil {
-		result, _ = classifyDisplay(fnErr, wErr, parentErr, opErr)
-		return result
+		classified, _ = classifyDisplay(fnErr, wErr, parentErr, opErr)
+		return classified
 	}
 	if kind == kindCancel && wrote {
-		c.noteDisplayedCancel(result)
+		c.noteDisplayedCancel(classified)
 	}
-	return result
+	return classified
 }
 
 func plainProgressLine(handle *Progress, cfg *progressConfig, kind resultKind) string {
@@ -402,11 +405,7 @@ func plainProgressLine(handle *Progress, cfg *progressConfig, kind resultKind) s
 		}
 		return ""
 	case kindCancel:
-		indicator := countLabel(snap.current, snap.total)
-		if cfg.percentage {
-			indicator = percentLabel(snap.current, snap.total)
-		}
-		return "Canceled · " + indicator
+		return "Canceled · " + countLabel(snap.current, snap.total)
 	default:
 		return countLabel(snap.current, snap.total)
 	}

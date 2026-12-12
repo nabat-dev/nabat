@@ -42,16 +42,25 @@ type StatusRow struct {
 	created  time.Time
 	frozen   bool          // true once a terminal/hide call freezes the timer
 	frozenAt time.Duration // elapsed at freeze; meaningful only when frozen
+	closed   bool          // set when Status finishes; later writes are ignored
+}
+
+// mutate applies fn unless the status display has already finished.
+func (r *StatusRow) mutate(fn func()) *StatusRow {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return r
+	}
+	fn()
+	return r
 }
 
 // Label sets the visible first column. When nil (never called), the key is
 // shown instead. Calling Label with an empty string is valid and renders
 // column 0 as blank. It is safe to call from any goroutine; last write wins.
 func (r *StatusRow) Label(s string) *StatusRow {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.label = &s
-	return r
+	return r.mutate(func() { r.label = &s })
 }
 
 // Set replaces the row's display cells. It does not change the row's
@@ -59,10 +68,7 @@ func (r *StatusRow) Label(s string) *StatusRow {
 // [StatusRow.Warn], [StatusRow.Done], or [StatusRow.Active] to change state.
 // It is safe to call from any goroutine; last write wins.
 func (r *StatusRow) Set(cells ...string) *StatusRow {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.cells = append([]string(nil), cells...)
-	return r
+	return r.mutate(func() { r.cells = append([]string(nil), cells...) })
 }
 
 // Icon overrides the symbol shown at the start of the row. The override wins
@@ -70,10 +76,7 @@ func (r *StatusRow) Set(cells ...string) *StatusRow {
 // override and fall back to the state default. It is safe to call from any
 // goroutine; last write wins.
 func (r *StatusRow) Icon(s string) *StatusRow {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.icon = &s
-	return r
+	return r.mutate(func() { r.icon = &s })
 }
 
 // Style overrides the theme color used for this row. It does not change the
@@ -84,10 +87,7 @@ func (r *StatusRow) Icon(s string) *StatusRow {
 //
 //	row.Set("Pending", "quota reached").Style(theme.TextMuted)
 func (r *StatusRow) Style(t theme.Token) *StatusRow {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.style = &t
-	return r
+	return r.mutate(func() { r.style = &t })
 }
 
 // Priority sets the row's sort position. Rows with a lower number appear
@@ -95,80 +95,68 @@ func (r *StatusRow) Style(t theme.Token) *StatusRow {
 // prioritized rows in insertion order. It is safe to call from any goroutine;
 // last write wins.
 func (r *StatusRow) Priority(n int) *StatusRow {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.priority = &n
-	return r
+	return r.mutate(func() { r.priority = &n })
 }
 
 // Success marks the row completed: stops animation, success icon,
 // [theme.StatusSuccess] style, and freezes the elapsed timer. Goroutine-safe.
 func (r *StatusRow) Success() *StatusRow {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.state = RowSuccess
-	r.freezeTimer()
-	return r
+	return r.mutate(func() {
+		r.state = RowSuccess
+		r.freezeTimer()
+	})
 }
 
 // Error marks the row failed: stops animation, error icon, [theme.StatusError]
 // style, and freezes the elapsed timer. Goroutine-safe.
 func (r *StatusRow) Error() *StatusRow {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.state = RowError
-	r.freezeTimer()
-	return r
+	return r.mutate(func() {
+		r.state = RowError
+		r.freezeTimer()
+	})
 }
 
 // Warn marks the row as a warning: stops animation, warning icon,
 // [theme.StatusWarning] style, and freezes the elapsed timer. Goroutine-safe.
 func (r *StatusRow) Warn() *StatusRow {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.state = RowWarning
-	r.freezeTimer()
-	return r
+	return r.mutate(func() {
+		r.state = RowWarning
+		r.freezeTimer()
+	})
 }
 
 // Done marks neutral completion: stops animation, done icon, freezes the
 // elapsed timer, no special theme color. Goroutine-safe.
 func (r *StatusRow) Done() *StatusRow {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.state = RowDone
-	r.freezeTimer()
-	return r
+	return r.mutate(func() {
+		r.state = RowDone
+		r.freezeTimer()
+	})
 }
 
 // Active returns the row to [RowActive]: restarts animation, resumes the
 // elapsed timer, and shows the row if hidden. Goroutine-safe.
 func (r *StatusRow) Active() *StatusRow {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.state = RowActive
-	r.resumeTimer()
-	r.hidden = false
-	return r
+	return r.mutate(func() {
+		r.state = RowActive
+		r.resumeTimer()
+		r.hidden = false
+	})
 }
 
 // Hide removes the row from the display without deleting it from the dedup
 // map. Restore with [StatusRow.Show] or [StatusRow.Active]. Goroutine-safe.
 func (r *StatusRow) Hide() *StatusRow {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.hidden = true
-	r.freezeTimer()
-	return r
+	return r.mutate(func() {
+		r.hidden = true
+		r.freezeTimer()
+	})
 }
 
 // Show makes a hidden row visible again. It does not change the row's
 // [RowState] or timer. It is safe to call from any goroutine.
 func (r *StatusRow) Show() *StatusRow {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.hidden = false
-	return r
+	return r.mutate(func() { r.hidden = false })
 }
 
 // freezeTimer records the elapsed duration if the timer is still ticking.

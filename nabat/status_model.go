@@ -53,7 +53,7 @@ type statusModel struct {
 	parent      context.Context
 	op          context.Context
 	cancel      context.CancelFunc
-	box         *errBox
+	result      *operationResult
 	out         teaOutcome
 	height      int // terminal height from tea.WindowSizeMsg
 	width       int // terminal width from tea.WindowSizeMsg
@@ -72,7 +72,7 @@ func newStatusModel(
 	th theme.ResolvedTheme,
 	parent, op context.Context,
 	cancel context.CancelFunc,
-	box *errBox,
+	result *operationResult,
 ) statusModel {
 	return statusModel{
 		owner:       owner,
@@ -85,7 +85,7 @@ func newStatusModel(
 		parent:      parent,
 		op:          op,
 		cancel:      cancel,
-		box:         box,
+		result:      result,
 	}
 }
 
@@ -96,8 +96,7 @@ func (m statusModel) Init() tea.Cmd {
 }
 
 func (m statusModel) wait() tea.Msg {
-	fnErr := m.box.wait()
-	m.handle.close()
+	fnErr := m.result.wait()
 	parentErr := m.parent.Err()
 	opErr := m.op.Err()
 	result, kind := classifyDisplay(fnErr, nil, parentErr, opErr)
@@ -137,24 +136,19 @@ func (m statusModel) View() tea.View {
 	snaps := m.handle.rowSnapshots()
 	var sb strings.Builder
 
-	// Header line follows the live title. A success message replaces it only
-	// after a successful result.
-	title := sanitizeTTYText(m.handle.getTitle())
-	if m.out.finished && m.out.kind == kindSuccess && m.cfg.success != "" {
-		title = sanitizeTTYText(m.cfg.success)
-	}
-	if title != "" || (m.out.finished && m.out.kind != kindSuccess && m.cfg.title != "") {
-		if m.out.finished {
-			icon := m.completionIcon()
-			sb.WriteString(icon)
+	if m.out.finished {
+		state, msg := m.handle.headerDecision(m.out.kind, m.cfg.success)
+		msg = sanitizeTTYText(msg)
+		sb.WriteString(m.iconFor(state))
+		if msg != "" {
 			sb.WriteString(" ")
-		} else {
-			sb.WriteString(m.spin.View())
-			sb.WriteString(" ")
+			sb.WriteString(m.titleStyle.Render(msg))
 		}
-		if title != "" {
-			sb.WriteString(m.titleStyle.Render(title))
-		}
+		sb.WriteString("\n")
+	} else if title := sanitizeTTYText(m.handle.getTitle()); title != "" {
+		sb.WriteString(m.spin.View())
+		sb.WriteString(" ")
+		sb.WriteString(m.titleStyle.Render(title))
 		sb.WriteString("\n")
 	}
 
@@ -312,9 +306,9 @@ func (m statusModel) rowIcon(snap rowSnapshot, spinFrame string) string {
 	}
 }
 
-// completionIcon returns the styled header icon for the completed state.
-func (m statusModel) completionIcon() string {
-	switch m.handle.headerState(m.out.kind) {
+// iconFor returns the styled header icon for state.
+func (m statusModel) iconFor(state RowState) string {
+	switch state {
 	case RowSuccess:
 		return m.th.Style(theme.StatusSuccess).Render(m.handle.icons.successIcon())
 	case RowError:

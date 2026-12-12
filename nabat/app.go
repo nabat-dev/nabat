@@ -896,26 +896,14 @@ func (a *App) MustCommand(name string, opts ...CommandOption) *Command {
 	return c
 }
 
-// useProcessSignals is true in a real process. Tests turn it off because
-// [signal.Notify] inside a synctest bubble panics: the runtime signal
-// goroutine lives outside the bubble. A subprocess that must see SIGINT
-// or SIGTERM turns it back on before Run.
-var useProcessSignals = true
-
 // Run parses [os.Args] and runs the matching command. ctx is the parent for
 // each [RunFunc]. On failure it prints an error and a help hint, unless
 // [WithErrorHandler] is set.
-func (a *App) Run(ctx context.Context) error { //nolint:contextcheck // both branches derive from ctx; tests skip signal.Notify
+func (a *App) Run(ctx context.Context) error { //nolint:contextcheck // a nil parent starts at background; the command context derives from it
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var signalCtx context.Context
-	var stopSignals context.CancelFunc
-	if useProcessSignals {
-		signalCtx, stopSignals = signal.NotifyContext(ctx, os.Interrupt)
-	} else {
-		signalCtx, stopSignals = context.WithCancel(ctx)
-	}
+	signalCtx, stopSignals := signal.NotifyContext(ctx, os.Interrupt)
 	defer stopSignals()
 
 	commandCtx, cancelCommand := context.WithCancel(signalCtx)

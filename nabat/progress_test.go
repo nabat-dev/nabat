@@ -210,7 +210,7 @@ func TestProgressNonTTYCancelLine(t *testing.T) {
 	err := Run(t, app, []string{"run"})
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Empty(t, stdout.String())
-	assert.Contains(t, stderr.String(), "Canceled · 25%")
+	assert.Contains(t, stderr.String(), "Canceled · 1 / 4")
 	assert.NotContains(t, stderr.String(), "\x1b")
 }
 
@@ -226,7 +226,7 @@ func TestProgressNarrowHeaderFits(t *testing.T) {
 		title:   "Generating release notes",
 		frames:  make(chan struct{}, 1),
 	}
-	model := newProgressModel(c, handle, &progressConfig{}, context.Background(), context.Background(), func() {}, newErrBox())
+	model := newProgressModel(c, handle, &progressConfig{}, context.Background(), context.Background(), func() {}, newOperationResult())
 	model.width = 32
 	view := model.renderLive()
 	line, _, _ := splitFirstLine(view)
@@ -242,7 +242,7 @@ func TestProgressDetailRemoval(t *testing.T) {
 	app := MustNew("test", WithIO(io))
 	c := app.NewBareContext()
 	handle := &Progress{total: 2, current: 1, title: "Files", frames: make(chan struct{}, 1)}
-	model := newProgressModel(c, handle, &progressConfig{}, context.Background(), context.Background(), func() {}, newErrBox())
+	model := newProgressModel(c, handle, &progressConfig{}, context.Background(), context.Background(), func() {}, newOperationResult())
 	handle.SetDetail("a-very-long-detail-name-that-will-be-truncated-in-the-view")
 	longView := model.renderLive()
 	assert.Contains(t, longView, "a-very-long-detail")
