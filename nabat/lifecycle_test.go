@@ -69,35 +69,65 @@ func TestOperationResultTwoWaiters(t *testing.T) {
 func TestSettleTeaJoinsEarlyExit(t *testing.T) {
 	t.Parallel()
 
-	parent := context.Background()
-	op, cancel := context.WithCancel(parent)
-	defer cancel()
-	result := newOperationResult()
-	cleaned := make(chan struct{})
-	go func() {
-		<-op.Done()
-		close(cleaned)
-		result.complete(errors.New("kept"))
-	}()
-	second := make(chan error, 1)
-	go func() { second <- result.wait() }()
-
-	streams, _, _, _ := testIO()
-	c := MustNew("test", WithIO(streams)).NewBareContext()
-	writeErr := errors.New("render failed")
-	err := c.settleTea(parent, op, cancel, result, idleModel{}, &liveSink{w: failWriter{err: writeErr}, cancel: cancel}, writeErr)
-
-	select {
-	case <-cleaned:
-	case <-time.After(2 * time.Second):
-		t.Fatal("worker was not canceled")
+	cases := []struct {
+		name   string
+		sink   *liveSink
+		runErr error
+	}{
+		{name: "renderer failure", sink: &liveSink{}, runErr: errors.New("render failed")},
+		{name: "clean early return"},
 	}
-	require.EqualError(t, err, "kept")
-	select {
-	case got := <-second:
-		require.EqualError(t, got, "kept")
-	case <-time.After(2 * time.Second):
-		t.Fatal("model waiter blocked")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			parent := t.Context()
+			op, cancel := context.WithCancel(parent)
+			defer cancel()
+			result := newOperationResult()
+			cleaned := make(chan struct{})
+			go func() {
+				<-op.Done()
+				close(cleaned)
+				result.complete(errors.New("kept"))
+			}()
+			second := make(chan error, 1)
+			go func() { second <- result.wait() }()
+
+			streams, _, _, _ := testIO()
+			c := MustNew("test", WithIO(streams)).NewBareContext()
+			var sink *liveSink
+			if tc.sink != nil {
+				sink = &liveSink{w: failWriter{err: tc.runErr}, cancel: cancel}
+				sink.err = tc.runErr
+			}
+			errc := make(chan error, 1)
+			go func() {
+				errc <- c.settleTea(parent, op, cancel, result, idleModel{}, sink, tc.runErr)
+			}()
+
+			var err error
+			select {
+			case err = <-errc:
+			case <-time.After(2 * time.Second):
+				cancel()
+				t.Fatal("settleTea blocked before the worker finished")
+			}
+			select {
+			case <-cleaned:
+			default:
+				t.Fatal("cleanup did not finish before settleTea returned")
+			}
+			require.EqualError(t, err, "kept")
+			require.ErrorIs(t, op.Err(), context.Canceled)
+			require.NoError(t, parent.Err())
+			select {
+			case got := <-second:
+				require.EqualError(t, got, "kept")
+			case <-time.After(2 * time.Second):
+				t.Fatal("model waiter blocked")
+			}
+		})
 	}
 }
 
@@ -260,38 +290,59 @@ func TestDisplayedCancelSuppression(t *testing.T) {
 	}
 }
 
+type callerKey struct{}
+
 func TestRepeatedRunsKeepCallerHealthy(t *testing.T) {
 	t.Parallel()
 
-	io, _, _, _ := testIO()
-	app := MustNew("test", WithIO(io))
-	var ids []string
-	step := 0
+	disk := errors.New("disk")
+	streams, _, _, _ := testIO()
+	app := MustNew("test", WithIO(streams))
+	var want int
+	var saw []int
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		ids = append(ids, fmt.Sprintf("%p", c.Context()))
-		step++
-		switch step {
-		case 2:
-			return c.Spinner(func(context.Context, *Spinner) error {
-				return errors.New("disk")
-			}, WithTitle("Bad"))
-		case 3:
-			return c.Spinner(func(context.Context, *Spinner) error {
-				return context.Canceled
-			}, WithTitle("Stop"))
-		default:
-			return c.Spinner(func(context.Context, *Spinner) error { return nil }, WithTitle("Ok"))
+		id, handlerOK := c.Context().Value(callerKey{}).(int)
+		if !handlerOK || id != want {
+			return fmt.Errorf("handler saw %v", c.Context().Value(callerKey{}))
 		}
+		return c.Spinner(func(ctx context.Context, _ *Spinner) error {
+			got, callbackOK := ctx.Value(callerKey{}).(int)
+			if !callbackOK || got != want {
+				return fmt.Errorf("callback saw %v", ctx.Value(callerKey{}))
+			}
+			saw = append(saw, got)
+			switch want {
+			case 2:
+				return disk
+			case 3:
+				return context.Canceled
+			default:
+				return nil
+			}
+		}, WithTitle("Ok"))
 	}))
-	require.NoError(t, Run(t, app, []string{"run"}))
-	require.Error(t, Run(t, app, []string{"run"}))
-	require.ErrorIs(t, Run(t, app, []string{"run"}), context.Canceled)
-	require.NoError(t, Run(t, app, []string{"run"}))
-	require.Len(t, ids, 4)
-	assert.NotEqual(t, ids[0], ids[1])
-	assert.NotEqual(t, ids[1], ids[2])
-	assert.NotEqual(t, ids[2], ids[3])
-	assert.NoError(t, t.Context().Err())
+
+	steps := []struct {
+		id   int
+		want error
+	}{
+		{id: 1},
+		{id: 2, want: disk},
+		{id: 3, want: context.Canceled},
+		{id: 4},
+	}
+	for _, step := range steps {
+		want = step.id
+		parent := context.WithValue(context.Background(), callerKey{}, step.id)
+		err := app.RunArgs(parent, "run")
+		if step.want == nil {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, step.want)
+		}
+		require.NoError(t, parent.Err())
+	}
+	assert.Equal(t, []int{1, 2, 3, 4}, saw)
 }
 
 func TestErrorHandlerSeesFinalErrorOnce(t *testing.T) {
@@ -361,56 +412,136 @@ func TestStatusHeaderPrecedence(t *testing.T) {
 	}
 }
 
-func TestFailedRowDoesNotChangeOutcome(t *testing.T) {
+func TestStatusPlainHonorsCompletion(t *testing.T) {
 	t.Parallel()
 
-	streams, _, stdout, stderr := testIO()
-	c := MustNew("test", WithIO(streams)).NewBareContext()
-	err := c.Status(func(_ context.Context, st *Status) error {
-		st.Row("disk").Set("full").Error()
-		return nil
-	}, WithTitle("Checking configuration"))
-	require.NoError(t, err)
-	assert.Empty(t, stdout.String())
-	out := stderr.String()
-	assert.Equal(t, 1, strings.Count(out, "Checking configuration"))
-	assert.Contains(t, out, "full")
-	assert.NotContains(t, out, "Failed")
+	disk := errors.New("disk")
+	ok := RowSuccess
+	bad := RowError
+	warn := RowWarning
+	cases := []struct {
+		name       string
+		success    string
+		fnErr      error
+		completion *RowState
+		failRow    bool
+		ready      bool
+		canceled   bool
+	}{
+		{name: "default success", success: "Ready", ready: true},
+		{name: "explicit success", success: "Ready", completion: &ok, ready: true},
+		{name: "explicit error", success: "Ready", completion: &bad},
+		{name: "explicit warning", success: "Ready", completion: &warn},
+		{name: "failed row", success: "Ready", failRow: true, ready: true},
+		{name: "callback failure", success: "Ready", fnErr: disk, completion: &ok},
+		{name: "cancellation", success: "Ready", fnErr: context.Canceled, completion: &ok, canceled: true},
+		{name: "success matches title", success: "Checking"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			streams, _, stdout, stderr := testIO()
+			c := MustNew("test", WithIO(streams)).NewBareContext()
+			err := c.Status(func(_ context.Context, st *Status) error {
+				row := st.Row("disk").Set("full")
+				if tc.failRow {
+					row.Error()
+				}
+				if tc.completion != nil {
+					st.SetCompletion(*tc.completion)
+				}
+				return tc.fnErr
+			}, WithTitle("Checking"), WithSuccessMessage(tc.success))
+			if tc.fnErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tc.fnErr)
+			}
+			assert.Empty(t, stdout.String())
+			out := stderr.String()
+			assert.Equal(t, 1, strings.Count(out, "Checking"))
+			assert.Contains(t, out, "full")
+			assert.NotContains(t, out, "Failed")
+			if tc.ready {
+				assert.Equal(t, 1, strings.Count(out, "Ready"))
+			} else {
+				assert.NotContains(t, out, "Ready")
+			}
+			if tc.canceled {
+				assert.Equal(t, 1, strings.Count(out, "Canceled"))
+				require.ErrorIs(t, c.displayedCancel, context.Canceled)
+			} else {
+				assert.NotContains(t, out, "Canceled")
+				assert.Nil(t, c.displayedCancel)
+			}
+		})
+	}
 }
 
-func TestStatusFastTTYTitleOnce(t *testing.T) {
+func TestStatusFastTTY(t *testing.T) {
 	t.Parallel()
 
-	synctest.Test(t, func(t *testing.T) {
-		io, _, stdout, stderr := testTTYIO()
-		c := MustNew("test", WithIO(io)).NewBareContext()
-		err := c.Status(func(context.Context, *Status) error {
-			time.Sleep(10 * time.Millisecond)
-			return nil
-		}, WithTitle("Checking configuration"), WithDelay(time.Second))
-		require.NoError(t, err)
-		assert.Empty(t, stdout.String())
-		out := stderr.String()
-		assert.Contains(t, out, "✓")
-		assert.Equal(t, 1, strings.Count(out, "Checking configuration"))
-		assert.NotContains(t, out, "\r")
-	})
-}
-
-func TestStatusTitlelessCancel(t *testing.T) {
-	t.Parallel()
-
-	synctest.Test(t, func(t *testing.T) {
-		io, _, _, stderr := testTTYIO()
-		c := MustNew("test", WithIO(io)).NewBareContext()
-		err := c.Status(func(context.Context, *Status) error {
-			return context.Canceled
-		}, WithDelay(time.Hour))
-		require.ErrorIs(t, err, context.Canceled)
-		out := stderr.String()
-		assert.Contains(t, out, "!")
-		assert.Contains(t, out, "Canceled")
-	})
+	cases := []struct {
+		name     string
+		title    string
+		delay    time.Duration
+		sleep    time.Duration
+		err      error
+		contains []string
+		once     string
+		noCR     bool
+	}{
+		{
+			name:     "title once",
+			title:    "Checking configuration",
+			delay:    time.Second,
+			sleep:    10 * time.Millisecond,
+			contains: []string{"✓"},
+			once:     "Checking configuration",
+			noCR:     true,
+		},
+		{
+			name:     "titleless cancel",
+			delay:    time.Hour,
+			err:      context.Canceled,
+			contains: []string{"!", "Canceled"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				streams, _, stdout, stderr := testTTYIO()
+				c := MustNew("test", WithIO(streams)).NewBareContext()
+				opts := []StatusOption{WithDelay(tc.delay)}
+				if tc.title != "" {
+					opts = append(opts, WithTitle(tc.title))
+				}
+				err := c.Status(func(context.Context, *Status) error {
+					if tc.sleep > 0 {
+						time.Sleep(tc.sleep)
+					}
+					return tc.err
+				}, opts...)
+				if tc.err == nil {
+					require.NoError(t, err)
+				} else {
+					require.ErrorIs(t, err, tc.err)
+				}
+				assert.Empty(t, stdout.String())
+				out := stderr.String()
+				for _, text := range tc.contains {
+					assert.Contains(t, out, text)
+				}
+				if tc.once != "" {
+					assert.Equal(t, 1, strings.Count(out, tc.once))
+				}
+				if tc.noCR {
+					assert.NotContains(t, out, "\r")
+				}
+			})
+		})
+	}
 }
 
 func TestProgressSuccessLineFitsWidth(t *testing.T) {
@@ -456,18 +587,107 @@ func TestLateStatusRowUpdateIsIgnored(t *testing.T) {
 	assert.Equal(t, []string{"old"}, row.snapshot().cells)
 }
 
-func TestSpinnerNoColorKeepsRedraw(t *testing.T) {
-	t.Setenv("NO_COLOR", "1")
-
-	synctest.Test(t, func(t *testing.T) {
-		io, _, _, stderr := testTTYIO()
-		c := MustNew("test", WithIO(io)).NewBareContext()
-		require.NoError(t, c.Spinner(func(_ context.Context, _ *Spinner) error {
-			time.Sleep(50 * time.Millisecond)
+func TestTTYHonorsColorPolicy(t *testing.T) {
+	progress := func(c *Context) error {
+		return c.Progress(4, func(_ context.Context, p *Progress) error {
+			p.Set(4)
 			return nil
-		}, WithTitle("Now"), WithDelay(0)))
-		assert.Contains(t, stderr.String(), "\r")
-	})
+		}, WithTitle("Copy"), WithDelay(time.Hour))
+	}
+	cases := []struct {
+		name    string
+		noColor bool
+		bubble  bool
+		texts   []string
+		sgr     bool
+		redraw  bool
+		call    func(*Context) error
+	}{
+		{
+			name:    "spinner without color",
+			noColor: true,
+			bubble:  true,
+			texts:   []string{"Now"},
+			redraw:  true,
+			call: func(c *Context) error {
+				return c.Spinner(func(_ context.Context, _ *Spinner) error {
+					time.Sleep(50 * time.Millisecond)
+					return nil
+				}, WithTitle("Now"), WithDelay(0))
+			},
+		},
+		{
+			name:    "progress without color",
+			noColor: true,
+			texts:   []string{"Copy"},
+			call:    progress,
+		},
+		{
+			name:    "status without color",
+			noColor: true,
+			texts:   []string{"Checking", "ok"},
+			call: func(c *Context) error {
+				return c.Status(func(_ context.Context, st *Status) error {
+					st.Row("disk").Set("ok").Success()
+					return nil
+				}, WithTitle("Checking"), WithDelay(time.Hour))
+			},
+		},
+		{
+			name:  "progress with color",
+			texts: []string{"Copy"},
+			sgr:   true,
+			call:  progress,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.noColor {
+				t.Setenv("NO_COLOR", "1")
+			} else {
+				t.Setenv("NO_COLOR", "")
+				t.Setenv("CLICOLOR_FORCE", "1")
+			}
+			exercise := func(t *testing.T) {
+				t.Helper()
+				streams, _, stdout, stderr := testTTYIO()
+				c := MustNew("test", WithIO(streams)).NewBareContext()
+				require.NoError(t, tc.call(c))
+				out := stderr.String()
+				for _, text := range tc.texts {
+					assert.Contains(t, out, text)
+				}
+				if tc.redraw {
+					assert.Contains(t, out, "\r")
+					assert.Contains(t, out, "\x1b[K")
+				}
+				assert.Equal(t, tc.sgr, hasSGR(out))
+				assert.Empty(t, stdout.String())
+			}
+			if tc.bubble {
+				synctest.Test(t, exercise)
+				return
+			}
+			exercise(t)
+		})
+	}
+}
+
+func hasSGR(s string) bool {
+	rest := s
+	for {
+		i := strings.Index(rest, "\x1b[")
+		if i < 0 {
+			return false
+		}
+		rest = rest[i+2:]
+		for len(rest) > 0 && (rest[0] == ';' || (rest[0] >= '0' && rest[0] <= '9')) {
+			rest = rest[1:]
+		}
+		if strings.HasPrefix(rest, "m") {
+			return true
+		}
+	}
 }
 
 func TestLiveWriteFailureCancelsWork(t *testing.T) {

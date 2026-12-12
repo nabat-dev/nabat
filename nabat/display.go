@@ -25,6 +25,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/term"
 	"github.com/spf13/cobra"
+	"gopherly.dev/termio/colorprofile"
 
 	tea "charm.land/bubbletea/v2"
 )
@@ -98,66 +99,54 @@ func mergeLeaf(a, b leafKind) leafKind {
 // this display stored.
 func inspectCancel(err, displayed error) (only, same bool) {
 	only = walkCause(err) == leafCancel
-	if !only || displayed == nil || !singleCause(err) {
+	if !only || displayed == nil {
 		return only, false
 	}
-	return only, chainReaches(err, displayed)
+	single, same := followDisplayed(err, displayed)
+	if !single {
+		return only, false
+	}
+	return only, same
 }
 
-// singleCause follows ordinary wrappers and one-element joins. A join with
-// any other length is not a single cause, even when a wrapper hides it.
-func singleCause(err error) bool {
+// followDisplayed walks one chain. A join of any other length is not a
+// single cause, even under a wrapper. same is true only when that whole
+// chain reaches displayed. An earlier identical value does not count if a
+// multi-branch join appears further down.
+func followDisplayed(err, displayed error) (single, same bool) {
+	matched := false
 	for err != nil {
+		if identicalError(err, displayed) {
+			matched = true
+		}
 		if multi, ok := err.(interface{ Unwrap() []error }); ok {
 			parts := multi.Unwrap()
 			if len(parts) != 1 || parts[0] == nil {
-				return false
+				return false, false
 			}
 			err = parts[0]
 			continue
 		}
-		single, ok := err.(interface{ Unwrap() error })
+		unwrap, ok := err.(interface{ Unwrap() error })
 		if !ok {
-			return true
+			return true, matched
 		}
-		next := single.Unwrap()
+		next := unwrap.Unwrap()
 		if next == nil {
-			return true
+			return true, matched
 		}
 		err = next
 	}
-	return false
-}
-
-// chainReaches reports whether err is displayed or a single-cause wrap of it.
-// Comparison uses the concrete value only when that type is comparable.
-func chainReaches(err, displayed error) bool {
-	for err != nil {
-		if identicalError(err, displayed) {
-			return true
-		}
-		if multi, ok := err.(interface{ Unwrap() []error }); ok {
-			parts := multi.Unwrap()
-			if len(parts) != 1 || parts[0] == nil {
-				return false
-			}
-			err = parts[0]
-			continue
-		}
-		single, ok := err.(interface{ Unwrap() error })
-		if !ok {
-			return false
-		}
-		err = single.Unwrap()
-	}
-	return false
+	return false, false
 }
 
 func identicalError(a, b error) bool {
 	if a == nil || b == nil || reflect.TypeOf(a) != reflect.TypeOf(b) {
 		return false
 	}
-	if !reflect.TypeOf(a).Comparable() {
+	// A struct can be comparable as a type while an interface field holds a
+	// slice. Comparing those values panics, so check both concrete values.
+	if !reflect.ValueOf(a).Comparable() || !reflect.ValueOf(b).Comparable() {
 		return false
 	}
 	return a == b //nolint:errorlint // identity of the stored display error, not errors.Is
@@ -325,6 +314,29 @@ func (s *liveSink) Err() error {
 	return s.err
 }
 
+// writeAdapted writes redraw controls unchanged, then styled text through the
+// stderr color policy. A stripping policy removes SGR and would also remove
+// erase-line, so those controls stay outside the policy. The sink still
+// records a short or failed write of either piece.
+func (c *Context) writeAdapted(sink *liveSink, controls, styled string) error {
+	if controls != "" {
+		if _, err := io.WriteString(sink, controls); err != nil {
+			return err
+		}
+		if err := sink.Err(); err != nil {
+			return err
+		}
+	}
+	if styled == "" {
+		return nil
+	}
+	adapted := colorprofile.From(c.app.cfg.outProfile).Apply(sink)
+	if _, err := io.WriteString(adapted, styled); err != nil {
+		return err
+	}
+	return sink.Err()
+}
+
 // liveFile keeps the terminal interface Bubble Tea and color detection use.
 // A plain writer stays a plain writer: it does not gain Fd.
 type liveFile struct {
@@ -373,27 +385,17 @@ func (c *Context) settleTea(parent, op context.Context, cancel context.CancelFun
 	if oc, ok := final.(interface{ outcome() teaOutcome }); ok {
 		got = oc.outcome()
 	}
+	writeErr := sink.Err()
+	if writeErr == nil {
+		writeErr = runErr
+	}
 	if !got.finished {
-		if runErr != nil || (sink != nil && sink.Err() != nil) {
-			cancel()
-		}
+		// The renderer stopped before classifying. Cancel first so the
+		// worker can finish, then keep its error ahead of the renderer.
+		cancel()
 		fnErr := result.wait()
-		writeErr := error(nil)
-		if sink != nil {
-			writeErr = sink.Err()
-		}
-		if writeErr == nil {
-			writeErr = runErr
-		}
 		classified, _ := classifyDisplay(fnErr, writeErr, parent.Err(), op.Err())
 		return classified
-	}
-	writeErr := error(nil)
-	if sink != nil {
-		writeErr = sink.Err()
-	}
-	if writeErr == nil && runErr != nil {
-		writeErr = runErr
 	}
 	if writeErr != nil {
 		classified, _ := classifyDisplay(got.fnErr, writeErr, got.parentErr, got.opErr)

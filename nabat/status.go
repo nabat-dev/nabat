@@ -468,7 +468,8 @@ func (c *Context) finishPlainStatus(handle *Status, cfg *statusConfig, parent, o
 	if table := handle.renderPlainTable(cfg); table != "" {
 		b.WriteString(table)
 	}
-	if kind == kindSuccess && cfg.success != "" && cfg.success != cfg.title {
+	state, _ := handle.headerDecision(kind, cfg.success)
+	if state == RowSuccess && cfg.success != "" && cfg.success != cfg.title {
 		b.WriteString(cfg.success)
 		b.WriteByte('\n')
 	}
@@ -497,7 +498,8 @@ func (c *Context) finishFastStatus(handle *Status, cfg *statusConfig, parent, op
 	if strings.TrimSpace(view) == "" {
 		return classified
 	}
-	if _, wErr := fmt.Fprint(c.io.RawErrOut(), view); wErr != nil {
+	sink := &liveSink{w: c.io.RawErrOut(), cancel: cancel}
+	if wErr := c.writeAdapted(sink, "", view); wErr != nil {
 		return classifyFirst(fnErr, wErr, parentErr, opErr)
 	}
 	if kind == kindCancel {

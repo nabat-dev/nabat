@@ -94,6 +94,53 @@ func TestInspectCancelSuppressesOnlySingleCause(t *testing.T) {
 	}
 }
 
+type sliceCancel struct{ v any }
+
+func (sliceCancel) Error() string { return "slice" }
+func (sliceCancel) Unwrap() error { return context.Canceled }
+
+type taggedCancel struct{ id int }
+
+func (taggedCancel) Error() string { return "tagged" }
+func (taggedCancel) Unwrap() error {
+	return errors.Join(context.Canceled, context.Canceled)
+}
+
+func TestIdenticalErrorSkipsIncomparableValues(t *testing.T) {
+	t.Parallel()
+
+	shown := context.Canceled
+	left := sliceCancel{v: []int{1}}
+	right := sliceCancel{v: []int{1}}
+	marked := taggedCancel{id: 1}
+	joined := errors.Join(shown, shown)
+	cases := []struct {
+		name        string
+		err         error
+		displayed   error
+		only        bool
+		same        bool
+		unsafeEqual bool
+	}{
+		{name: "slice in an interface field", err: left, displayed: right, only: true, unsafeEqual: true},
+		{name: "ordinary wrap", err: fmt.Errorf("upload: %w", shown), displayed: shown, only: true, same: true},
+		{name: "wrapper over a join", err: marked, displayed: marked, only: true},
+		{name: "displayed join", err: joined, displayed: joined, only: true},
+		{name: "wrapped join with a real failure", err: fmt.Errorf("release: %w", errors.Join(shown, errors.New("save"))), displayed: joined},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if tc.unsafeEqual {
+				assert.False(t, identicalError(tc.err, tc.displayed))
+			}
+			only, same := inspectCancel(tc.err, tc.displayed)
+			assert.Equal(t, tc.only, only)
+			assert.Equal(t, tc.same, same)
+		})
+	}
+}
+
 func TestLiveSinkLatchesFirstWrite(t *testing.T) {
 	t.Parallel()
 

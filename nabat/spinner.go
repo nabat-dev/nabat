@@ -405,16 +405,11 @@ func (c *Context) runTTYSpinner(
 	writeLive := func() error {
 		prefix := activeStyle.Render(frames[frameIdx%len(frames)])
 		title := sanitizeTTYText(handle.title())
-		var err error
+		text := prefix
 		if title != "" {
-			_, err = fmt.Fprintf(sink, "\r\033[K%s %s", prefix, titleStyle.Render(title))
-		} else {
-			_, err = fmt.Fprintf(sink, "\r\033[K%s", prefix)
+			text += " " + titleStyle.Render(title)
 		}
-		if err == nil {
-			err = sink.Err()
-		}
-		return err
+		return c.writeAdapted(sink, "\r\033[K", text)
 	}
 
 	writeDone := func(kind resultKind, animated bool) error {
@@ -426,22 +421,16 @@ func (c *Context) runTTYSpinner(
 		if kind == kindCancel {
 			title = cancelLabel(title)
 		}
-		var err error
-		switch {
-		case animated && title != "":
-			_, err = fmt.Fprintf(sink, "\r\033[K%s %s\n", icon, titleStyle.Render(title))
-		case animated:
-			_, err = fmt.Fprintf(sink, "\r\033[K%s\n", icon)
-		case title != "":
-			// Fast path: static acknowledgment line, never animated.
-			_, err = fmt.Fprintf(sink, "%s %s\n", icon, titleStyle.Render(title))
-		default:
-			_, err = fmt.Fprintf(sink, "%s\n", icon)
+		text := icon
+		if title != "" {
+			text += " " + titleStyle.Render(title)
 		}
-		if err == nil {
-			err = sink.Err()
+		text += "\n"
+		controls := ""
+		if animated {
+			controls = "\r\033[K"
 		}
-		return err
+		return c.writeAdapted(sink, controls, text)
 	}
 
 	// finish reads both context errors before the deferred operation cancel.

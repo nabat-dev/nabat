@@ -370,7 +370,8 @@ func (c *Context) writeProgressResult(handle *Progress, cfg *progressConfig, par
 		model.out.finished = true
 		view := model.renderFinal()
 		if strings.TrimSpace(view) != "" {
-			_, wErr = fmt.Fprint(c.io.RawErrOut(), view)
+			sink := &liveSink{w: c.io.RawErrOut(), cancel: cancel}
+			wErr = c.writeAdapted(sink, "", view)
 			wrote = wErr == nil
 		}
 	} else {
