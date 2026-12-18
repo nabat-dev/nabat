@@ -89,7 +89,7 @@ func (c *Context) Input(prompt string, opts ...FieldOption[string]) (string, err
 	var out string
 	applyInitial(&out, pc)
 	f := buildInputField(&out, pc)
-	if runErr := c.app.runPromptField(f); runErr != nil {
+	if runErr := c.runPromptField(f); runErr != nil {
 		return "", runErr
 	}
 	return out, nil
@@ -152,7 +152,7 @@ func (c *Context) Confirm(prompt string, opts ...FieldOption[bool]) (bool, error
 	var out bool
 	applyInitial(&out, pc)
 	f := buildConfirmField(&out, pc)
-	if runErr := c.app.runPromptField(f); runErr != nil {
+	if runErr := c.runPromptField(f); runErr != nil {
 		return false, runErr
 	}
 	return out, nil
@@ -180,7 +180,7 @@ func (c *Context) TextInput(prompt string, opts ...FieldOption[string]) (string,
 	var out string
 	applyInitial(&out, pc)
 	f := buildTextField(&out, pc)
-	if runErr := c.app.runPromptField(f); runErr != nil {
+	if runErr := c.runPromptField(f); runErr != nil {
 		return "", runErr
 	}
 	return out, nil
@@ -207,7 +207,7 @@ func (c *Context) FilePicker(prompt string, opts ...FieldOption[string]) (string
 	var out string
 	applyInitial(&out, pc)
 	f := buildFileField(&out, pc)
-	if runErr := c.app.runPromptField(f); runErr != nil {
+	if runErr := c.runPromptField(f); runErr != nil {
 		return "", runErr
 	}
 	return out, nil
@@ -243,7 +243,7 @@ func (c *Context) Select[E comparable](prompt string, choices []E, defaultVal E,
 		fn := pc.validate
 		f = f.Validate(func(v E) error { return fn(v) })
 	}
-	if err := c.app.runPromptField(f); err != nil {
+	if err := c.runPromptField(f); err != nil {
 		return zero, err
 	}
 	return out, nil
@@ -281,7 +281,7 @@ func (c *Context) MultiSelect[E comparable](prompt string, choices, defaultVal [
 		fn := pc.validate
 		f = f.Validate(func(v []E) error { return fn(v) })
 	}
-	if err := c.app.runPromptField(f); err != nil {
+	if err := c.runPromptField(f); err != nil {
 		return nil, err
 	}
 	return out, nil

@@ -222,13 +222,13 @@ deployctl deploy staging --yes
 					return err
 				}
 
-				if err := c.Progress(args.Replicas, func(ctx context.Context, p *nabat.Progress) error {
+				if err := c.Progress(args.Replicas, func(ctx context.Context, _ *nabat.Progress, counter *nabat.ProgressCounter) error {
 					for i := range args.Replicas {
 						if err := ctx.Err(); err != nil {
 							return err
 						}
 						time.Sleep(300 * time.Millisecond)
-						p.Set(i + 1)
+						counter.Set(i + 1)
 					}
 					return nil
 				}, nabat.WithTitle("Rolling out pods"), nabat.WithProgressWidth(40)); err != nil {

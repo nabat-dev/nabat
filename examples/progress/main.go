@@ -44,7 +44,7 @@ func main() {
 
 func runFiles(c *nabat.Context, fail bool) error {
 	names := []string{"notes.md", "changelog.md", "readme.md"}
-	return c.Progress(len(names), func(ctx context.Context, p *nabat.Progress) error {
+	return c.Progress(len(names), func(ctx context.Context, p *nabat.Progress, counter *nabat.ProgressCounter) error {
 		for i, name := range names {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -56,7 +56,7 @@ func runFiles(c *nabat.Context, fail bool) error {
 			if fail && i == 2 {
 				return fmt.Errorf("%s: write failed", name)
 			}
-			p.Increment()
+			counter.Increment()
 		}
 		return nil
 	}, nabat.WithTitle("Processing files"), nabat.WithSuccessMessage("Processed files"))
@@ -64,24 +64,18 @@ func runFiles(c *nabat.Context, fail bool) error {
 
 func runBatch(c *nabat.Context) error {
 	steps := []string{"scan", "plan", "apply"}
-	return c.Progress(len(steps), func(ctx context.Context, p *nabat.Progress) error {
-		for _, step := range steps {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			p.SetTitle(step)
-			if err := process(ctx, step); err != nil {
-				return err
-			}
-			p.Increment()
+	return c.ProgressEach(steps, func(ctx context.Context, p *nabat.Progress, step string) error {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		return nil
+		p.SetTitle(step)
+		return process(ctx, step)
 	}, nabat.WithTitle("Batch"), nabat.WithSuccessMessage("Batch done"))
 }
 
 func runCounts(c *nabat.Context) error {
 	const total = 8
-	return c.Progress(total, func(ctx context.Context, p *nabat.Progress) error {
+	return c.Progress(total, func(ctx context.Context, _ *nabat.Progress, counter *nabat.ProgressCounter) error {
 		for n := 2; n <= total; n += 2 {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -89,7 +83,7 @@ func runCounts(c *nabat.Context) error {
 			if err := process(ctx, fmt.Sprintf("%d", n)); err != nil {
 				return err
 			}
-			p.Set(n)
+			counter.Set(n)
 		}
 		return nil
 	}, nabat.WithTitle("Absolute counts"), nabat.WithSuccessMessage("Counts recorded"))

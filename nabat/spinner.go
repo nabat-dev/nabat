@@ -25,10 +25,6 @@ import (
 	"nabat.dev/theme"
 )
 
-// defaultSpinnerDelay is how long work runs before the spinner appears.
-// Faster work prints one static line.
-const defaultSpinnerDelay = 200 * time.Millisecond
-
 // SpinnerType selects frames for [WithSpinnerType]. Use [SpinnerDots],
 // [SpinnerLine], and the other Spinner* helpers. Callers do not import
 // the spinner package.
@@ -71,70 +67,6 @@ func SpinnerHamburger() SpinnerType { return SpinnerType(spinner.Hamburger) }
 // SpinnerEllipsis returns the ellipsis preset (., .., ...).
 func SpinnerEllipsis() SpinnerType { return SpinnerType(spinner.Ellipsis) }
 
-// SpinnerOption configures [Context.Spinner].
-type SpinnerOption interface {
-	applySpinner(*spinnerConfig) error
-}
-
-// StatusOption configures [Context.Status].
-type StatusOption interface {
-	applyStatus(*statusConfig) error
-}
-
-// ProgressOption configures [Context.Progress].
-type ProgressOption interface {
-	applyProgress(*progressConfig) error
-}
-
-// LiveOption configures [Context.Spinner], [Context.Status], and
-// [Context.Progress]. [WithTitle], [WithSuccessMessage], and [WithDelay]
-// return it.
-type LiveOption interface {
-	SpinnerOption
-	StatusOption
-	ProgressOption
-}
-
-// SpinnerStatusOption configures [Context.Spinner] and [Context.Status].
-// [WithSpinnerType] and [WithSpinnerIcons] return it. Progress does not accept it.
-type SpinnerStatusOption interface {
-	SpinnerOption
-	StatusOption
-}
-
-// sharedOption is the value behind [LiveOption] and [SpinnerStatusOption].
-type sharedOption struct {
-	spinnerFn  func(*spinnerConfig) error
-	statusFn   func(*statusConfig) error
-	progressFn func(*progressConfig) error
-}
-
-func (o sharedOption) applySpinner(c *spinnerConfig) error {
-	if o.spinnerFn == nil {
-		return nil
-	}
-	return o.spinnerFn(c)
-}
-
-func (o sharedOption) applyStatus(c *statusConfig) error {
-	if o.statusFn == nil {
-		return nil
-	}
-	return o.statusFn(c)
-}
-
-func (o sharedOption) applyProgress(c *progressConfig) error {
-	if o.progressFn == nil {
-		return nil
-	}
-	return o.progressFn(c)
-}
-
-// statusOnlyOption is a [StatusOption] that does not apply to a spinner.
-type statusOnlyOption func(*statusConfig) error
-
-func (f statusOnlyOption) applyStatus(c *statusConfig) error { return f(c) }
-
 type spinnerConfig struct {
 	title       string
 	success     string
@@ -142,58 +74,6 @@ type spinnerConfig struct {
 	icons       Icons
 	delay       time.Duration
 	delaySet    bool
-}
-
-// WithDelay sets how long work runs before a live TTY display appears.
-// The default is 200ms. Zero starts immediately. A negative delay is invalid.
-// Work that finishes first prints one line and skips the live view.
-//
-// Example:
-//
-//	c.Spinner(fn, WithDelay(0))
-func WithDelay(d time.Duration) LiveOption {
-	apply := func() error {
-		if d < 0 {
-			return fmt.Errorf("nabat: WithDelay: delay must be >= 0")
-		}
-		return nil
-	}
-	return sharedOption{
-		spinnerFn: func(c *spinnerConfig) error {
-			if err := apply(); err != nil {
-				return err
-			}
-			c.delay = d
-			c.delaySet = true
-			return nil
-		},
-		statusFn: func(c *statusConfig) error {
-			if err := apply(); err != nil {
-				return err
-			}
-			c.delay = d
-			c.delaySet = true
-			return nil
-		},
-		progressFn: func(c *progressConfig) error {
-			if err := apply(); err != nil {
-				return err
-			}
-			c.delay = d
-			c.delaySet = true
-			return nil
-		},
-	}
-}
-
-// WithSuccessMessage sets the line shown after success. Failure and
-// cancellation keep the latest title.
-func WithSuccessMessage(msg string) LiveOption {
-	return sharedOption{
-		spinnerFn:  func(c *spinnerConfig) error { c.success = msg; return nil },
-		statusFn:   func(c *statusConfig) error { c.success = msg; return nil },
-		progressFn: func(c *progressConfig) error { c.success = msg; return nil },
-	}
 }
 
 // WithSpinnerType sets the animation. It works for [Context.Spinner] and

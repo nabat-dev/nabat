@@ -14,6 +14,15 @@
 
 package nabat
 
+import (
+	"errors"
+	"fmt"
+	"os"
+	"time"
+
+	"charm.land/huh/v2"
+)
+
 // widgetMode selects which interactive widget is rendered for a string prompt.
 // The default (zero value) is a single-line input widget.
 type widgetMode int
@@ -133,4 +142,45 @@ func applyInitial[T any](target *T, pc promptConfig) {
 		return
 	}
 	*target = v
+}
+
+// runPromptForm runs one Huh form. Outside a progress question it uses
+// RunWithContext. Inside one, a live stderr TTY gets its own graceful
+// program, and accessible or redirected stderr stays on line input.
+func (c *Context) runPromptForm(form *huh.Form, fields []huh.Field, accessible bool, timeout time.Duration) error {
+	if form == nil {
+		return fmt.Errorf("%w: prompt form is nil", ErrInvalidOption)
+	}
+	if c == nil || c.io == nil {
+		return fmt.Errorf("%w: prompt requires IO", ErrInvalidOption)
+	}
+	if os.Getenv("TERM") == "dumb" {
+		accessible = true
+	}
+	form.WithInput(c.io.RawIn()).WithOutput(c.io.RawErrOut())
+	if c.progressOperation() == nil {
+		if err := c.Context().Err(); err != nil {
+			return err
+		}
+		err := form.RunWithContext(c.Context())
+		if errors.Is(err, huh.ErrTimeout) {
+			if ctxErr := c.Context().Err(); ctxErr != nil {
+				return ctxErr
+			}
+		}
+		return err
+	}
+	if err := c.Context().Err(); err != nil {
+		return err
+	}
+	if accessible || !c.io.IsStderrTTY() {
+		return c.runAccessibleFields(fields, timeout)
+	}
+	return c.runProgressPrompt(form, timeout)
+}
+
+func (c *Context) runPromptField(field huh.Field) error {
+	form := huh.NewForm(huh.NewGroup(field))
+	c.app.applyHuhThemeForAdHocPrompt(form)
+	return c.runPromptForm(form, []huh.Field{field}, false, 0)
 }

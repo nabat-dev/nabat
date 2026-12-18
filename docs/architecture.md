@@ -372,7 +372,11 @@ writer per invocation:
 - **Semantic output**: styled symbols and a message (`Success`, `Warn`,
   `Error`, `Info`, print helpers), with optional key-value pairs.
 - **Structured output**: tables, lists, trees, JSON / YAML / TOML, encoding,
-  highlighting, progress bars.
+  highlighting, and progress. `Progress` takes a manual counter.
+  `ProgressEach` walks a slice. Both share one bar. Skips and the final
+  line stay on stderr. Questions suspend that bar and restore it. The
+  live renderer and the plain writer are separate sinks, so a failed
+  skip write fails the operation.
 - **Diagnostic logging**: `Context.Logger()` returns a `*slog.Logger`. Install
   one with `nabat.WithLogger` or `nabat.WithExtension(logging.New(...))`
   (themed logger, optional `--verbose` / `--log-level`). Otherwise you get a

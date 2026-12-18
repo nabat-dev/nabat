@@ -39,22 +39,10 @@ type statusConfig struct {
 	delaySet    bool
 }
 
-// WithTitle sets the header title for [Context.Spinner] or [Context.Status].
-// For Status it appears above the rows with an animated spinner while the work
-// function runs and a completion icon when it returns. For Spinner it is the
-// initial animated line (and the plain line printed in the non-TTY path).
-//
-// Example:
-//
-//	c.Spinner(fn, nabat.WithTitle("Deploying"))
-//	c.Status(fn, nabat.WithTitle("Deploying"))
-func WithTitle(title string) LiveOption {
-	return sharedOption{
-		spinnerFn:  func(c *spinnerConfig) error { c.title = title; return nil },
-		statusFn:   func(c *statusConfig) error { c.title = title; return nil },
-		progressFn: func(c *progressConfig) error { c.title = title; return nil },
-	}
-}
+// statusOnlyOption is a [StatusOption] that does not apply to a spinner.
+type statusOnlyOption func(*statusConfig) error
+
+func (f statusOnlyOption) applyStatus(c *statusConfig) error { return f(c) }
 
 // WithColumns sets status column headers for the label and Set() cells.
 // An "AGE" header is appended unless [WithoutElapsed] is set.

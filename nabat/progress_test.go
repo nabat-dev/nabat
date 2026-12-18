@@ -15,34 +15,48 @@
 package nabat
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"sync"
 	"testing"
+	"time"
 	"unicode"
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"nabat.dev/theme"
 )
 
 func TestProgressValidatesBeforeWork(t *testing.T) {
 	t.Parallel()
 
+	t.Run("nil callback", func(t *testing.T) {
+		t.Parallel()
+
+		io, _, stdout, _ := testIO()
+		app := MustNew("test", WithIO(io))
+		app.MustCommand("run", WithRun(func(c *Context) error {
+			return c.Progress(3, nil)
+		}))
+		err := Run(t, app, []string{"run"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "callback is nil")
+		assert.Empty(t, stdout.String())
+	})
+
 	cases := []struct {
 		name   string
 		total  int
 		opts   []ProgressOption
-		nilFn  bool
 		substr string
 	}{
 		{name: "non-positive total", total: 0, substr: "total must be > 0"},
 		{name: "zero width", total: 3, opts: []ProgressOption{WithProgressWidth(0)}, substr: "WithProgressWidth"},
 		{name: "nil option", total: 3, opts: []ProgressOption{nil}, substr: "progress option"},
-		{name: "nil callback", total: 3, nilFn: true, substr: "callback is nil"},
 		{name: "negative delay", total: 3, opts: []ProgressOption{WithDelay(-1)}, substr: "WithDelay"},
 		{name: "wide fill", total: 3, opts: []ProgressOption{WithProgressFillCharacters('中', ProgressEmptyLight)}, substr: "WithProgressFillCharacters"},
 		{name: "control fill", total: 3, opts: []ProgressOption{WithProgressFillCharacters('\n', ProgressEmptyLight)}, substr: "WithProgressFillCharacters"},
@@ -53,27 +67,28 @@ func TestProgressValidatesBeforeWork(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-
-			io, _, stdout, _ := testIO()
-			app := MustNew("test", WithIO(io))
-			called := false
-			app.MustCommand("run", WithRun(func(c *Context) error {
-				fn := func(context.Context, *Progress) error {
-					called = true
-					return nil
-				}
-				if tc.nilFn {
-					return c.Progress(tc.total, nil, tc.opts...)
-				}
-				return c.Progress(tc.total, fn, tc.opts...)
-			}))
-			err := Run(t, app, []string{"run"})
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), tc.substr)
-			assert.False(t, called, "invalid config must not start the callback")
-			assert.Empty(t, stdout.String())
+			assertProgressRejected(t, tc.total, tc.opts, tc.substr)
 		})
 	}
+}
+
+func assertProgressRejected(t *testing.T, total int, opts []ProgressOption, substr string) {
+	t.Helper()
+
+	io, _, stdout, _ := testIO()
+	app := MustNew("test", WithIO(io))
+	called := false
+	app.MustCommand("run", WithRun(func(c *Context) error {
+		return c.Progress(total, func(context.Context, *Progress, *ProgressCounter) error {
+			called = true
+			return nil
+		}, opts...)
+	}))
+	err := Run(t, app, []string{"run"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), substr)
+	assert.False(t, called, "invalid config must not start the callback")
+	assert.Empty(t, stdout.String())
 }
 
 func TestProgressFillPresetsArePrintableSingleCell(t *testing.T) {
@@ -99,33 +114,71 @@ func TestProgressFillPresetsArePrintableSingleCell(t *testing.T) {
 func TestProgressClampsCounts(t *testing.T) {
 	t.Parallel()
 
-	io, _, stdout, stderr := testIO()
-	app := MustNew("test", WithIO(io))
-	app.MustCommand("run", WithRun(func(c *Context) error {
-		return c.Progress(10, func(_ context.Context, p *Progress) error {
-			steps := []struct {
-				name  string
-				apply func(*Progress)
-				want  int
-			}{
-				{name: "set then large negative add", apply: func(p *Progress) { p.Set(5); p.Add(-100) }, want: 0},
-				{name: "negative set", apply: func(p *Progress) { p.Set(-1) }, want: 0},
-				{name: "set then step back", apply: func(p *Progress) { p.Set(3); p.Add(-1) }, want: 2},
-				{name: "add past total", apply: func(p *Progress) { p.Add(100) }, want: 10},
-			}
-			for _, step := range steps {
-				step.apply(p)
-				assert.Equal(t, step.want, p.snapshot().current, step.name)
-			}
-			p.Set(4)
-			return nil
+	sets := []struct {
+		name         string
+		total, start int
+		n, want      int
+	}{
+		{name: "negative set", total: 10, start: 0, n: -1, want: 0},
+	}
+	adds := []struct {
+		name         string
+		total, start int
+		n, want      int
+	}{
+		{name: "set then large negative add", total: 10, start: 5, n: -100, want: 0},
+		{name: "set then step back", total: 10, start: 3, n: -1, want: 2},
+		{name: "add past total", total: 10, start: 0, n: 100, want: 10},
+	}
+	for _, tc := range sets {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assertProgressCurrent(t, tc.total, tc.start, func(counter *ProgressCounter) { counter.Set(tc.n) }, tc.want)
 		})
-	}))
+	}
+	for _, tc := range adds {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assertProgressCurrent(t, tc.total, tc.start, func(counter *ProgressCounter) { counter.Add(tc.n) }, tc.want)
+		})
+	}
 
-	require.NoError(t, Run(t, app, []string{"run"}))
-	assert.Empty(t, stdout.String())
-	assert.Contains(t, stderr.String(), "4 / 10")
-	assert.NotContains(t, stderr.String(), "\x1b")
+	t.Run("rewind ends at four of ten", func(t *testing.T) {
+		t.Parallel()
+
+		io, _, stdout, stderr := testIO()
+		app := MustNew("test", WithIO(io))
+		app.MustCommand("run", WithRun(func(c *Context) error {
+			return c.Progress(10, func(_ context.Context, _ *Progress, counter *ProgressCounter) error {
+				counter.Set(5)
+				counter.Add(-100)
+				counter.Set(-1)
+				counter.Set(3)
+				counter.Add(-1)
+				counter.Add(100)
+				counter.Set(4)
+				return nil
+			})
+		}))
+		require.NoError(t, Run(t, app, []string{"run"}))
+		assert.Empty(t, stdout.String())
+		assert.Contains(t, stderr.String(), "4/10")
+		assert.NotContains(t, stderr.String(), "\x1b")
+	})
+}
+
+func assertProgressCurrent(t *testing.T, total, start int, apply func(*ProgressCounter), want int) {
+	t.Helper()
+
+	streams, _, _, _ := testIO()
+	c := MustNew("test", WithIO(streams)).NewBareContext()
+	err := c.Progress(total, func(_ context.Context, p *Progress, counter *ProgressCounter) error {
+		counter.Set(start)
+		apply(counter)
+		assert.Equal(t, want, p.snapshot().current)
+		return nil
+	})
+	require.NoError(t, err)
 }
 
 func TestProgressConcurrentIncrement(t *testing.T) {
@@ -138,18 +191,21 @@ func TestProgressConcurrentIncrement(t *testing.T) {
 	io, _, _, _ := testIO()
 	app := MustNew("test", WithIO(io))
 	app.MustCommand("test", WithRun(func(c *Context) error {
-		return c.Progress(total, func(_ context.Context, p *Progress) error {
+		return c.Progress(total, func(_ context.Context, p *Progress, counter *ProgressCounter) error {
 			var wg sync.WaitGroup
+			start := make(chan struct{})
 			for range goroutines {
 				wg.Go(func() {
+					<-start
 					for range incrementsPerGoroutine {
-						p.Increment()
+						counter.Increment()
 					}
 				})
 			}
+			close(start)
 			wg.Wait()
 			assert.Equal(t, total, p.snapshot().current)
-			p.Add(1)
+			counter.Add(1)
 			assert.Equal(t, total, p.snapshot().current, "count stays at total")
 			return nil
 		})
@@ -165,13 +221,24 @@ func TestProgressLateUpdateIgnored(t *testing.T) {
 	app := MustNew("test", WithIO(io))
 	app.MustCommand("run", WithRun(func(c *Context) error {
 		var p *Progress
-		err := c.Progress(5, func(_ context.Context, bar *Progress) error {
+		var counter *ProgressCounter
+		err := c.Progress(5, func(_ context.Context, bar *Progress, count *ProgressCounter) error {
 			p = bar
-			p.Set(2)
+			counter = count
+			counter.Set(2)
+			p.SetTitle("Copy")
+			p.SetDetail("file")
 			return nil
 		})
-		p.Set(4)
+		counter.Set(4)
+		p.SetTitle("later")
+		p.SetDetail("gone")
+		p.Skip("late")
 		assert.Equal(t, 2, p.snapshot().current)
+		assert.Equal(t, "Copy", p.snapshot().title)
+		assert.Equal(t, "file", p.snapshot().detail)
+		assert.Equal(t, 0, p.snapshot().skipped)
+		assert.ErrorIs(t, p.Interact(context.Background(), func(*Context) error { return nil }), ErrInvalidOption)
 		return err
 	}))
 	require.NoError(t, Run(t, app, []string{"run"}))
@@ -183,8 +250,8 @@ func TestProgressFailureAfterTotal(t *testing.T) {
 	io, _, _, stderr := testIO()
 	app := MustNew("test", WithIO(io))
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		err := c.Progress(3, func(_ context.Context, p *Progress) error {
-			p.Set(3)
+		err := c.Progress(3, func(_ context.Context, _ *Progress, counter *ProgressCounter) error {
+			counter.Set(3)
 			return assert.AnError
 		}, WithTitle("Files"))
 		require.ErrorIs(t, err, assert.AnError)
@@ -202,8 +269,8 @@ func TestProgressNonTTYCancelLine(t *testing.T) {
 	io, _, stdout, stderr := testIO()
 	app := MustNew("test", WithIO(io))
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		return c.Progress(4, func(ctx context.Context, p *Progress) error {
-			p.Set(1)
+		return c.Progress(4, func(_ context.Context, _ *Progress, counter *ProgressCounter) error {
+			counter.Set(1)
 			return context.Canceled
 		}, WithTitle("Copy"), WithProgressPercentage())
 	}))
@@ -212,81 +279,6 @@ func TestProgressNonTTYCancelLine(t *testing.T) {
 	assert.Empty(t, stdout.String())
 	assert.Contains(t, stderr.String(), "Canceled · 1 / 4")
 	assert.NotContains(t, stderr.String(), "\x1b")
-}
-
-func TestProgressNarrowHeaderFits(t *testing.T) {
-	t.Parallel()
-
-	io, _, _, _ := testIO()
-	app := MustNew("test", WithIO(io))
-	c := app.NewBareContext()
-	handle := &Progress{
-		total:   22,
-		current: 16,
-		title:   "Generating release notes",
-		frames:  make(chan struct{}, 1),
-	}
-	model := newProgressModel(c, handle, &progressConfig{}, context.Background(), context.Background(), func() {}, newOperationResult())
-	model.width = 32
-	view := model.renderLive()
-	line, _, _ := splitFirstLine(view)
-	assert.Contains(t, line, "Generating release notes")
-	assert.Contains(t, line, "16 / 22")
-	assert.LessOrEqual(t, ansi.StringWidth(line), 32)
-}
-
-func TestProgressDetailRemoval(t *testing.T) {
-	t.Parallel()
-
-	io, _, _, _ := testIO()
-	app := MustNew("test", WithIO(io))
-	c := app.NewBareContext()
-	handle := &Progress{total: 2, current: 1, title: "Files", frames: make(chan struct{}, 1)}
-	model := newProgressModel(c, handle, &progressConfig{}, context.Background(), context.Background(), func() {}, newOperationResult())
-	handle.SetDetail("a-very-long-detail-name-that-will-be-truncated-in-the-view")
-	longView := model.renderLive()
-	assert.Contains(t, longView, "a-very-long-detail")
-	handle.SetDetail("short")
-	assert.Contains(t, model.renderLive(), "short")
-	assert.NotContains(t, model.renderLive(), "a-very-long-detail")
-	handle.SetDetail("")
-	assert.NotContains(t, model.renderLive(), "short")
-}
-
-func TestProgressPercentageRounding(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct {
-		current int
-		total   int
-		percent int
-		label   string
-	}{
-		{current: 1, total: 3, percent: 33, label: "33%"},
-		{current: 2, total: 3, percent: 67, label: "67%"},
-	}
-	for _, tc := range cases {
-		assert.Equal(t, tc.percent, roundedPercent(tc.current, tc.total))
-		assert.Equal(t, tc.label, percentLabel(tc.current, tc.total))
-	}
-}
-
-func TestBuildProgressModelUsesMutedTrack(t *testing.T) {
-	t.Parallel()
-
-	io, _, _, _ := testIO()
-	io.SetStderrTTY(true)
-	app := MustNew("test", WithIO(io))
-	c := app.NewBareContext()
-	model := buildProgressModel(c, &progressConfig{
-		fillSet:   true,
-		fillFull:  ProgressFillFullBlock,
-		fillEmpty: ProgressEmptyLight,
-	}, 40)
-	rt := app.Theme()
-	assert.Equal(t, rt.Style(theme.TextMuted).GetForeground(), model.EmptyColor)
-	assert.Equal(t, ProgressFillFullBlock, model.Full)
-	assert.Equal(t, ProgressEmptyLight, model.Empty)
 }
 
 func TestProgressCancelThenRunAgain(t *testing.T) {
@@ -304,14 +296,14 @@ func TestProgressCancelThenRunAgain(t *testing.T) {
 		} else {
 			assert.NotEqual(t, firstID, id)
 		}
-		return c.Progress(2, func(ctx context.Context, p *Progress) error {
+		return c.Progress(2, func(ctx context.Context, _ *Progress, counter *ProgressCounter) error {
 			if calls == 1 {
-				p.Set(1)
+				counter.Set(1)
 				c.requestInterrupt(nil)
 				<-ctx.Done()
 				return ctx.Err()
 			}
-			p.Set(2)
+			counter.Set(2)
 			return nil
 		}, WithTitle("Copy"))
 	}))
@@ -324,7 +316,7 @@ func TestProgressCancelThenRunAgain(t *testing.T) {
 
 	stderr.Reset()
 	require.NoError(t, Run(t, app, []string{"run"}))
-	assert.Equal(t, "Copy\n", stderr.String())
+	assert.Equal(t, "Copy\nCopy · 2 completed\n", stderr.String())
 	assert.Equal(t, 2, calls)
 }
 
@@ -335,8 +327,8 @@ func TestProgressMixedErrorStillPrints(t *testing.T) {
 	app := MustNew("test", WithIO(io))
 	saveErr := errors.New("failed to save checkpoint")
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		return c.Progress(2, func(ctx context.Context, p *Progress) error {
-			p.Set(1)
+		return c.Progress(2, func(ctx context.Context, _ *Progress, counter *ProgressCounter) error {
+			counter.Set(1)
 			c.requestInterrupt(nil)
 			<-ctx.Done()
 			return fmt.Errorf("release failed: %w", errors.Join(ctx.Err(), saveErr))
@@ -350,11 +342,183 @@ func TestProgressMixedErrorStillPrints(t *testing.T) {
 	assert.Contains(t, stderr.String(), "failed to save checkpoint")
 }
 
-func splitFirstLine(s string) (line, rest string, ok bool) {
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\n' {
-			return s[:i], s[i+1:], true
-		}
+func TestProgressCanceledParent(t *testing.T) {
+	t.Parallel()
+
+	t.Run("manual", func(t *testing.T) {
+		t.Parallel()
+		assertCanceledParent(t, func(c *Context) error {
+			return c.Progress(2, func(context.Context, *Progress, *ProgressCounter) error {
+				return errProgressCalled
+			})
+		})
+	})
+
+	cases := []struct {
+		name  string
+		steps []string
+	}{
+		{name: "each", steps: []string{"a"}},
+		{name: "each nil slice", steps: nil},
 	}
-	return s, "", false
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			steps := tc.steps
+			assertCanceledParent(t, func(c *Context) error {
+				return c.ProgressEach(steps, func(context.Context, *Progress, string) error {
+					return errProgressCalled
+				})
+			})
+		})
+	}
+}
+
+var errProgressCalled = errors.New("progress callback ran")
+
+func assertCanceledParent(t *testing.T, run func(*Context) error) {
+	t.Helper()
+
+	streams, _, stdout, stderr := testIO()
+	app := MustNew("test", WithIO(streams))
+	app.MustCommand("run", WithRun(func(c *Context) error {
+		parent, cancel := context.WithCancel(c.Context())
+		cancel()
+		c.SetContext(parent)
+		err := run(c)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.NotErrorIs(t, err, errProgressCalled)
+		return nil
+	}))
+	require.NoError(t, Run(t, app, []string{"run"}))
+	assert.Empty(t, stdout.String())
+	assert.Empty(t, stderr.String())
+}
+
+func TestProgressIntegerLimits(t *testing.T) {
+	t.Parallel()
+
+	sets := []struct {
+		name         string
+		total, start int
+		n, want      int
+	}{
+		{name: "two of ten", total: 10, start: 0, n: 2, want: 2},
+		{name: "saturates at total", total: 10, start: 5, n: math.MaxInt, want: 10},
+		{name: "max int total", total: math.MaxInt, start: 0, n: math.MaxInt, want: math.MaxInt},
+	}
+	adds := []struct {
+		name         string
+		total, start int
+		n, want      int
+	}{
+		{name: "add three", total: 10, start: 2, n: 3, want: 5},
+		{name: "underflow from total", total: 10, start: 10, n: math.MinInt, want: 0},
+		{name: "add past max int total", total: math.MaxInt, start: math.MaxInt, n: 1, want: math.MaxInt},
+		{name: "underflow from max int", total: math.MaxInt, start: math.MaxInt, n: math.MinInt, want: 0},
+	}
+	for _, tc := range sets {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assertProgressCurrent(t, tc.total, tc.start, func(counter *ProgressCounter) { counter.Set(tc.n) }, tc.want)
+		})
+	}
+	for _, tc := range adds {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assertProgressCurrent(t, tc.total, tc.start, func(counter *ProgressCounter) { counter.Add(tc.n) }, tc.want)
+		})
+	}
+}
+
+func TestProgressManualOutcomes(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		run  func(*Context) error
+		want string
+	}{
+		{name: "forward", run: func(c *Context) error {
+			return c.Progress(10, func(_ context.Context, _ *Progress, counter *ProgressCounter) error {
+				counter.Set(2)
+				counter.Add(3)
+				return nil
+			})
+		}, want: "5/10 · 5 completed\n"},
+		{name: "rewind after skip", run: func(c *Context) error {
+			return c.Progress(10, func(_ context.Context, p *Progress, counter *ProgressCounter) error {
+				counter.Set(5)
+				p.Skip("cached")
+				counter.Set(2)
+				return nil
+			}, WithTitle("Build"))
+		}, want: "Build\n↷ cached\nBuild · 2/10 · 1 skipped\n"},
+		{name: "saturation is not rewind", run: func(c *Context) error {
+			return c.Progress(10, func(_ context.Context, p *Progress, counter *ProgressCounter) error {
+				counter.Set(10)
+				counter.Add(3)
+				p.Skip("already full")
+				return nil
+			}, WithTitle("Build"))
+		}, want: "Build\n↷ already full\nBuild · 10 completed · 1 skipped\n"},
+		{name: "more skips than total", run: func(c *Context) error {
+			return c.Progress(2, func(_ context.Context, p *Progress, _ *ProgressCounter) error {
+				p.Skip("a")
+				p.Skip("b")
+				p.Skip("c")
+				return nil
+			})
+		}, want: "↷ a\n↷ b\n↷ c\n2/2 · 0 completed · 3 skipped\n"},
+		{name: "rewind then skips", run: func(c *Context) error {
+			return c.Progress(2, func(_ context.Context, p *Progress, counter *ProgressCounter) error {
+				counter.Set(2)
+				counter.Add(-1)
+				p.Skip("a")
+				p.Skip("b")
+				p.Skip("c")
+				return nil
+			})
+		}, want: "↷ a\n↷ b\n↷ c\n2/2 · 3 skipped\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			streams, _, stdout, stderr := testIO()
+			c := MustNew("test", WithIO(streams)).NewBareContext()
+			require.NoError(t, tc.run(c))
+			assert.Empty(t, stdout.String())
+			assert.Equal(t, tc.want, stderr.String())
+		})
+	}
+}
+
+func TestProgressSkipWriteFailure(t *testing.T) {
+	t.Parallel()
+
+	writeErr := errors.New("skip failed")
+	cases := []struct {
+		name   string
+		stderr io.Writer
+		tty    bool
+		opts   []ProgressOption
+		want   error
+	}{
+		{name: "stderr write error", stderr: failWriter{err: writeErr}, want: writeErr},
+		{name: "tty short write", stderr: shortWriter{}, tty: true, opts: []ProgressOption{WithDelay(time.Hour)}, want: io.ErrShortWrite},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			streams := NewIO(&bytes.Buffer{}, &bytes.Buffer{}, tc.stderr)
+			streams.SetStderrTTY(tc.tty)
+			c := MustNew("test", WithIO(streams)).NewBareContext()
+			err := c.Progress(2, func(_ context.Context, p *Progress, _ *ProgressCounter) error {
+				p.Skip("cached")
+				return nil
+			}, tc.opts...)
+			require.ErrorIs(t, err, tc.want)
+		})
+	}
 }

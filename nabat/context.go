@@ -30,7 +30,8 @@ import (
 // Context is what each [RunFunc] receives: args, flags, the working directory,
 // and the parent [App]. Read values with [Context.Bind] or [BindAs]. It
 // forwards [context.Context] to the context from [App.Run]. Do not share it
-// across goroutines or keep it after the handler returns.
+// across goroutines or keep it after the handler returns. A progress question
+// gets its own context for the prompt and must not keep that either.
 type Context struct {
 	ctx context.Context
 	app *App

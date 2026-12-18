@@ -778,6 +778,7 @@ func (c *Context) Form(opts ...FormOption) error {
 		return formFallbackWalk(fc.groups)
 	}
 
+	var fields []huh.Field
 	huhGroups := make([]*huh.Group, 0, len(fc.groups))
 	for i, g := range fc.groups {
 		huhFields := make([]huh.Field, 0, len(g.fields))
@@ -787,6 +788,7 @@ func (c *Context) Form(opts ...FormOption) error {
 				return fmt.Errorf("nabat: form field %q: %w", fe.fieldTitle(), err)
 			}
 			huhFields = append(huhFields, hf)
+			fields = append(fields, hf)
 		}
 		hg := huh.NewGroup(huhFields...)
 		// Chrome precedence: form-level title/description fall through to the
@@ -822,8 +824,7 @@ func (c *Context) Form(opts ...FormOption) error {
 		form = form.WithTimeout(fc.timeout)
 	}
 	c.app.applyHuhTheme(form)
-	form = form.WithInput(c.io.RawIn()).WithOutput(c.io.RawErrOut())
-	return form.Run()
+	return c.runPromptForm(form, fields, fc.accessible, fc.timeout)
 }
 
 // UnsafeForm runs a Huh form built from raw [huh.Field] values. Use this
@@ -835,8 +836,7 @@ func (c *Context) UnsafeForm(fields ...huh.Field) error {
 	}
 	form := huh.NewForm(huh.NewGroup(fields...))
 	c.app.applyHuhTheme(form)
-	form = form.WithInput(c.io.RawIn()).WithOutput(c.io.RawErrOut())
-	return form.Run()
+	return c.runPromptForm(form, fields, false, 0)
 }
 
 // formFallbackWalk writes fallback values into every field's target pointer

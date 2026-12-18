@@ -44,9 +44,9 @@ func (i argDef) validate() error {
 	return validateDefaultType("arg", i.name, i.valueType, i.config)
 }
 
-func (a *App) promptArg(def argDef, startDir string) (any, error) {
+func (c *Context) promptArg(def argDef) (any, error) {
 	pc := def.prompt
-	pc.contextDir = startDir
+	pc.contextDir = c.Dir()
 
 	switch def.valueType.kind {
 	case valueString:
@@ -60,43 +60,43 @@ func (a *App) promptArg(def argDef, startDir string) (any, error) {
 		default:
 			field = buildInputField(&out, pc)
 		}
-		if err := a.runPromptField(field); err != nil {
+		if err := c.runPromptField(field); err != nil {
 			return nil, err
 		}
 		return out, nil
 	case valueBool:
 		var out bool
-		if err := a.runPromptField(buildConfirmField(&out, pc)); err != nil {
+		if err := c.runPromptField(buildConfirmField(&out, pc)); err != nil {
 			return nil, err
 		}
 		return out, nil
 	case valueInt:
 		var target int
-		if err := a.runPromptField(buildNumericInputField(&target, pc)); err != nil {
+		if err := c.runPromptField(buildNumericInputField(&target, pc)); err != nil {
 			return nil, err
 		}
 		return target, nil
 	case valueInt64:
 		var target int64
-		if err := a.runPromptField(buildNumericInputField(&target, pc)); err != nil {
+		if err := c.runPromptField(buildNumericInputField(&target, pc)); err != nil {
 			return nil, err
 		}
 		return target, nil
 	case valueUint:
 		var target uint
-		if err := a.runPromptField(buildNumericInputField(&target, pc)); err != nil {
+		if err := c.runPromptField(buildNumericInputField(&target, pc)); err != nil {
 			return nil, err
 		}
 		return target, nil
 	case valueFloat:
 		var target float64
-		if err := a.runPromptField(buildNumericInputField(&target, pc)); err != nil {
+		if err := c.runPromptField(buildNumericInputField(&target, pc)); err != nil {
 			return nil, err
 		}
 		return target, nil
 	case valueDuration:
 		var target time.Duration
-		if err := a.runPromptField(buildNumericInputField(&target, pc)); err != nil {
+		if err := c.runPromptField(buildNumericInputField(&target, pc)); err != nil {
 			return nil, err
 		}
 		return target, nil
@@ -118,7 +118,7 @@ func (a *App) promptArg(def argDef, startDir string) (any, error) {
 			fn := pc.validate
 			f = f.Validate(func(s string) error { return fn(s) })
 		}
-		if err := a.runPromptField(f); err != nil {
+		if err := c.runPromptField(f); err != nil {
 			return nil, err
 		}
 		return out, nil
@@ -143,18 +143,11 @@ func (a *App) promptArg(def argDef, startDir string) (any, error) {
 			fn := pc.validate
 			f = f.Validate(func(ss []string) error { return fn(ss) })
 		}
-		if err := a.runPromptField(f); err != nil {
+		if err := c.runPromptField(f); err != nil {
 			return nil, err
 		}
 		return out, nil
 	default:
 		return nil, fmt.Errorf("%w for arg prompt", ErrInvalidValueType)
 	}
-}
-
-func (a *App) runPromptField(field huh.Field) error {
-	form := huh.NewForm(huh.NewGroup(field))
-	a.applyHuhThemeForAdHocPrompt(form)
-	form = form.WithInput(a.io.RawIn()).WithOutput(a.io.RawErrOut())
-	return form.Run()
 }

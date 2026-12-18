@@ -326,26 +326,26 @@ func TestProgressNonTTYCount(t *testing.T) {
 		name   string
 		total  int
 		opts   []nabat.ProgressOption
-		update func(*nabat.Progress)
+		update func(*nabat.ProgressCounter)
 		want   string
 	}{
 		{
 			name:  "two increments",
 			total: 3,
-			update: func(p *nabat.Progress) {
-				p.Increment()
-				p.Increment()
+			update: func(counter *nabat.ProgressCounter) {
+				counter.Increment()
+				counter.Increment()
 			},
-			want: "2 / 3\n",
+			want: "2/3 · 2 completed\n",
 		},
-		{name: "set clamps", total: 5, update: func(p *nabat.Progress) { p.Set(999) }, want: "5 / 5\n"},
-		{name: "add clamps", total: 3, update: func(p *nabat.Progress) { p.Add(100) }, want: "3 / 3\n"},
+		{name: "set clamps", total: 5, update: func(counter *nabat.ProgressCounter) { counter.Set(999) }, want: "5/5 · 5 completed\n"},
+		{name: "add clamps", total: 3, update: func(counter *nabat.ProgressCounter) { counter.Add(100) }, want: "3/3 · 3 completed\n"},
 		{
 			name:   "width does not change the count line",
 			total:  3,
 			opts:   []nabat.ProgressOption{nabat.WithProgressWidth(60)},
-			update: func(p *nabat.Progress) { p.Increment() },
-			want:   "1 / 3\n",
+			update: func(counter *nabat.ProgressCounter) { counter.Increment() },
+			want:   "1/3 · 1 completed\n",
 		},
 	}
 	for _, tc := range cases {
@@ -354,8 +354,8 @@ func TestProgressNonTTYCount(t *testing.T) {
 			io, _, stdout, stderr := nabattest.NewIO()
 			app := nabat.MustNew("test", nabat.WithIO(io))
 			app.MustCommand("run", nabat.WithRun(func(c *nabat.Context) error {
-				return c.Progress(tc.total, func(_ context.Context, p *nabat.Progress) error {
-					tc.update(p)
+				return c.Progress(tc.total, func(_ context.Context, _ *nabat.Progress, counter *nabat.ProgressCounter) error {
+					tc.update(counter)
 					return nil
 				}, tc.opts...)
 			}))

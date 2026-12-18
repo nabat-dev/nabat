@@ -831,7 +831,7 @@ c.Markdown("# Hello\nworld")     // rendered Markdown to stdout
 **Progress:**
 
 ```go
-err := c.Progress(len(files), func(ctx context.Context, p *nabat.Progress) error {
+err := c.Progress(len(files), func(ctx context.Context, p *nabat.Progress, counter *nabat.ProgressCounter) error {
     for _, file := range files {
         if err := ctx.Err(); err != nil {
             return err
@@ -840,11 +840,13 @@ err := c.Progress(len(files), func(ctx context.Context, p *nabat.Progress) error
         if err := process(ctx, file); err != nil {
             return err
         }
-        p.Increment()
+        counter.Increment()
     }
     return nil
 }, nabat.WithTitle("Processing files"), nabat.WithProgressWidth(40))
 ```
+
+`ProgressEach` does the same for a slice. It calls the callback once per element, in order, and counts a successful return as one step. `p.Skip` counts that step as skipped and the callback should then return nil. Questions use `p.Interact` or `p.InteractAs` with the callback's context. The choice values belong to the caller.
 
 ### Interactive Output
 

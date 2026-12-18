@@ -21,6 +21,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/term"
@@ -266,6 +267,28 @@ func (r *operationResult) tryReady() (error, bool) {
 	}
 }
 
+// waitLive reports whether the operation finished during the startup delay.
+// Status uses it to skip the renderer for work that ends before the first
+// paint. Progress has its own driver and does not call this.
+func waitLive(ctx context.Context, result *operationResult, delay time.Duration) (error, bool) {
+	if delay <= 0 {
+		return result.tryReady()
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-result.done:
+		return result.err, true
+	case <-ctx.Done():
+		return result.wait(), true
+	case <-timer.C:
+		if err, ok := result.tryReady(); ok {
+			return err, true
+		}
+		return nil, false
+	}
+}
+
 // liveSink records the first failed or short write and cancels the operation.
 // Write does not wait for the callback.
 type liveSink struct {
@@ -368,15 +391,22 @@ type teaOutcome struct {
 
 // runTea starts one live session. Do not pass tea.WithContext: canceling it
 // skips the final frame. Classify first, then tea.Quit, so that frame flushes.
-func (c *Context) runTea(cancel context.CancelFunc, model tea.Model) (tea.Model, *liveSink, error) {
+func (c *Context) runTea(cancel context.CancelFunc, model tea.Model, setup ...func(*liveSink) []tea.ProgramOption) (tea.Model, *liveSink, error) {
 	out, sink := wrapLiveOutput(c.io.RawErrOut(), cancel)
 	stop := listenTerm(func() { c.requestInterrupt(cancel) })
 	defer stop()
-	final, err := tea.NewProgram(model,
+	opts := []tea.ProgramOption{
 		tea.WithInput(c.io.RawIn()),
 		tea.WithOutput(out),
 		tea.WithoutSignalHandler(),
-	).Run()
+	}
+	for _, fn := range setup {
+		if fn == nil {
+			continue
+		}
+		opts = append(opts, fn(sink)...)
+	}
+	final, err := tea.NewProgram(model, opts...).Run()
 	return final, sink, err
 }
 

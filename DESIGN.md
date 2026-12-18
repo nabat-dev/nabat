@@ -905,13 +905,17 @@ Alternative spinner shapes are implementation options rather than brand identity
 
 ## 18. Progress
 
-`Context.Progress` represents a finite number of steps. The callback does the work and receives a child of the command context. Nabat draws the bar and reports the result.
+`Context.Progress` is a manual total. `Context.ProgressEach` is one step per slice element, in order. Both share one bar, one renderer, and one result. The total is fixed when the call starts. Reaching it does not stop the callback, and a nil return does not fill the counter.
 
-It writes to stderr so it does not corrupt piped stdout.
+The manual callback receives a `ProgressCounter`. `Increment`, `Add`, and `Set` live only there. `ProgressEach` advances once when a step returns nil. `Skip` records that step instead. Skip is not control flow: the caller returns nil or continues. An empty reason is shown as "skipped". Skip lines stay on screen, including above a live bar, and they are not merged with the detail line.
 
-When stderr is a TTY, the bar appears after a short delay and updates in place. Reaching the total does not finish the callback. Ctrl+C cancels the command, waits for the callback, and replaces the bar with one cancellation line.
+A question uses `Interact` or `InteractAs` with the operation context or a child of it. Nabat suspends the bar, runs the callback with a scoped context, and restores the same bar. Typed answers belong to the application. Nabat does not treat a string, a zero value, or an error as a skip.
 
-When stderr is not a TTY, Nabat prints a title once when one was set, then one final line. It does not log each update and it does not emit cursor escapes.
+It writes to stderr so it does not corrupt piped stdout. A live TTY waits for the delay, then draws one bar. Ctrl+C cancels the command, waits for the callback, and replaces the bar with one cancellation line. A question opened before the first paint does not flash an empty bar.
+
+When stderr is not a TTY, Nabat prints the title once when one was set, then each skip on its own line, then one final line. The final line repeats the title when that is the success text. It does not log each update and it does not emit cursor escapes.
+
+Success text is the explicit success message, otherwise the current title, otherwise the count. It then reports how many units were completed. After a rewind it reports the position instead of guessing a completed count. Recorded skips are included either way. A full counter by itself is not a rewind.
 
 Progress must remain readable without animation. Finite progress, stderr ownership, and a stable non-TTY form are the contract. Exact themed colors are an implementation of that contract, not a second palette.
 

@@ -25,7 +25,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -153,7 +152,7 @@ func TestPlainTitleWriteFailureSkipsWork(t *testing.T) {
 			}, WithTitle("Title"))
 		}},
 		{name: "progress", call: func(c *Context, calls *int) error {
-			return c.Progress(2, func(ctx context.Context, _ *Progress) error {
+			return c.Progress(2, func(ctx context.Context, _ *Progress, _ *ProgressCounter) error {
 				*calls++
 				<-ctx.Done()
 				return ctx.Err()
@@ -192,21 +191,22 @@ func TestPlainTitlePrecedesWork(t *testing.T) {
 
 	cases := []struct {
 		name string
+		want string
 		call func(*Context, *bytes.Buffer) error
 	}{
-		{name: "spinner", call: func(c *Context, stderr *bytes.Buffer) error {
+		{name: "spinner", want: "Building\n", call: func(c *Context, stderr *bytes.Buffer) error {
 			return c.Spinner(func(context.Context, *Spinner) error {
 				assert.Contains(t, stderr.String(), "Building")
 				return nil
 			}, WithTitle("Building"))
 		}},
-		{name: "progress", call: func(c *Context, stderr *bytes.Buffer) error {
-			return c.Progress(2, func(context.Context, *Progress) error {
+		{name: "progress", want: "Building\nBuilding · 0 completed\n", call: func(c *Context, stderr *bytes.Buffer) error {
+			return c.Progress(2, func(context.Context, *Progress, *ProgressCounter) error {
 				assert.Contains(t, stderr.String(), "Building")
 				return nil
 			}, WithTitle("Building"))
 		}},
-		{name: "status", call: func(c *Context, stderr *bytes.Buffer) error {
+		{name: "status", want: "Building\n", call: func(c *Context, stderr *bytes.Buffer) error {
 			return c.Status(func(context.Context, *Status) error {
 				assert.Contains(t, stderr.String(), "Building")
 				return nil
@@ -220,7 +220,7 @@ func TestPlainTitlePrecedesWork(t *testing.T) {
 			c := MustNew("test", WithIO(streams)).NewBareContext()
 			require.NoError(t, tc.call(c, stderr))
 			assert.Empty(t, stdout.String())
-			assert.Equal(t, "Building\n", stderr.String())
+			assert.Equal(t, tc.want, stderr.String())
 		})
 	}
 }
@@ -236,7 +236,7 @@ func TestNextDisplayDoesNotHideWrappedCancel(t *testing.T) {
 		}, WithTitle("First")); err != nil && !errors.Is(err, context.Canceled) {
 			return err
 		}
-		return c.Progress(2, func(context.Context, *Progress) error {
+		return c.Progress(2, func(context.Context, *Progress, *ProgressCounter) error {
 			return fmt.Errorf("upload failed: %w", context.Canceled)
 		}, WithTitle("Second"))
 	}))
@@ -354,7 +354,7 @@ func TestErrorHandlerSeesFinalErrorOnce(t *testing.T) {
 		got = append(got, err)
 	}))
 	app.MustCommand("run", WithRun(func(c *Context) error {
-		if err := c.Progress(1, func(context.Context, *Progress) error {
+		if err := c.Progress(1, func(context.Context, *Progress, *ProgressCounter) error {
 			return errors.New("disk")
 		}); err != nil {
 			return c.Spinner(func(context.Context, *Spinner) error { return err }, WithTitle("Again"))
@@ -544,34 +544,6 @@ func TestStatusFastTTY(t *testing.T) {
 	}
 }
 
-func TestProgressSuccessLineFitsWidth(t *testing.T) {
-	t.Parallel()
-
-	io, _, _, _ := testIO()
-	c := MustNew("test", WithIO(io)).NewBareContext()
-	handle := &Progress{total: 4, current: 4, title: "Generating a very long release note title", frames: make(chan struct{}, 1)}
-	model := newProgressModel(c, handle, &progressConfig{}, context.Background(), context.Background(), func() {}, newOperationResult())
-	model.width = 32
-	model.out = teaOutcome{kind: kindSuccess, finished: true}
-	line := strings.TrimRight(model.renderFinal(), "\n")
-	assert.LessOrEqual(t, ansi.StringWidth(line), 32)
-	assert.Contains(t, line, "✓")
-}
-
-func TestProgressLiveHidesCounterButCancelKeepsCount(t *testing.T) {
-	t.Parallel()
-
-	io, _, _, _ := testIO()
-	c := MustNew("test", WithIO(io)).NewBareContext()
-	handle := &Progress{total: 4, current: 1, title: "Copy", frames: make(chan struct{}, 1)}
-	cfg := &progressConfig{hideCounter: true}
-	model := newProgressModel(c, handle, cfg, context.Background(), context.Background(), func() {}, newOperationResult())
-	model.width = 40
-	assert.NotContains(t, model.renderLive(), "1 / 4")
-	model.out = teaOutcome{kind: kindCancel, finished: true}
-	assert.Contains(t, model.renderFinal(), "1 / 4")
-}
-
 func TestLateStatusRowUpdateIsIgnored(t *testing.T) {
 	t.Parallel()
 
@@ -589,8 +561,8 @@ func TestLateStatusRowUpdateIsIgnored(t *testing.T) {
 
 func TestTTYHonorsColorPolicy(t *testing.T) {
 	progress := func(c *Context) error {
-		return c.Progress(4, func(_ context.Context, p *Progress) error {
-			p.Set(4)
+		return c.Progress(4, func(_ context.Context, _ *Progress, counter *ProgressCounter) error {
+			counter.Set(4)
 			return nil
 		}, WithTitle("Copy"), WithDelay(time.Hour))
 	}
@@ -696,7 +668,7 @@ func TestLiveWriteFailureCancelsWork(t *testing.T) {
 	writeErr := errors.New("stderr write failed")
 	type display func(*Context) error
 	progress := func(c *Context) error {
-		return c.Progress(4, func(ctx context.Context, _ *Progress) error {
+		return c.Progress(4, func(ctx context.Context, _ *Progress, _ *ProgressCounter) error {
 			<-ctx.Done()
 			return ctx.Err()
 		}, WithTitle("Copy"), WithDelay(0))
